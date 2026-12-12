@@ -2,7 +2,7 @@
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from poe2brain.config import DEFAULT_LEAGUE, normalize_league_name, require_international
@@ -37,15 +37,40 @@ def execute_find_upgrades(
     include_unfinished: bool = False,
     limit: int = 10,
     league: str = DEFAULT_LEAGUE,
+    unique_name: str | None = None,
+    max_level: int | None = None,
+    max_str: int | None = None,
+    max_dex: int | None = None,
+    max_int: int | None = None,
+    open_trade_page: bool = False,
+    rank_weights: Mapping[str, float] | Sequence[str] | None = None,
+    max_searches: int | None = None,
+    target_listings: int | None = None,
 ) -> dict[str, Any]:
     require_international("Live trade upgrades")
+    from poe2brain.trade.scan import parse_weight_args
+
+    weights = parse_weight_args(rank_weights)
+    wearable_filters: dict[str, Any] = {
+        "unique_name": unique_name,
+        "max_required_level": max_level,
+        "max_required_str": max_str,
+        "max_required_dex": max_dex,
+        "max_required_int": max_int,
+    }
+    # A named Unique or explicit requirement caps describe a direct shopping search, which
+    # PoB2's weighted slot query cannot express, so route straight to trade2. Ranking weights
+    # request an exhaustive market scan, which also stays trade-only.
+    direct_search = bool(weights) or any(v is not None for v in wearable_filters.values())
     svc = common.get_build_service()
     if build_source:
         svc.load_build(build_source, slot=slot)
         common.save_pob_slot_snapshot(svc, slot, new_build=True)
 
-    has_build = (not no_pob) and common.ensure_pob_slot_loaded(
-        svc, slot=slot, require_existing=False
+    has_build = (
+        (not no_pob)
+        and not direct_search
+        and common.ensure_pob_slot_loaded(svc, slot=slot, require_existing=False)
     )
 
     if has_build:
@@ -63,7 +88,7 @@ def execute_find_upgrades(
             normalize_craft_topoff=normalize_craft_topoff,
             include_unfinished=include_unfinished,
         )
-        return report.model_dump(mode="json")
+        return _with_trade_page(report.model_dump(mode="json"), open_trade_page)
 
     target = None
     if include_unfinished:
@@ -79,6 +104,30 @@ def execute_find_upgrades(
             status="securable" if securable_only else "available",
         )
     advisor = common.get_trade_advisor()
+    if weights:
+        scan = advisor.scan_trade_candidates(
+            weights=weights,
+            league=league,
+            securable_only=securable_only,
+            max_searches=max_searches,
+            limit=limit,
+            target_listings=target_listings,
+            slot_or_category=equip_slot,
+            stat_filters_or_weights=stat_filters or None,
+            max_price_exalted=max_exalted,
+            min_spirit=min_spirit if min_spirit > 0 else None,
+            **wearable_filters,
+        )
+        out = scan.model_dump(mode="json")
+        out["mode"] = "market_scan"
+        out["equipment_slot"] = equip_slot
+        out["trade_url"] = scan.shortlist_url or (
+            scan.ranked[0].trade_url if scan.ranked else None
+        )
+        if securable_only:
+            out["buyout_steps"] = list(INSTANT_BUYOUT_STEPS)
+        return _with_trade_page(out, open_trade_page)
+
     pc_res = advisor.find_trade_candidates(
         league=league,
         slot_or_category=equip_slot,
@@ -87,6 +136,7 @@ def execute_find_upgrades(
         min_spirit=min_spirit if min_spirit > 0 else None,
         securable_only=securable_only,
         limit=limit,
+        **wearable_filters,
     )
     out = pc_res.model_dump(mode="json")
     if target is not None:
@@ -104,6 +154,30 @@ def execute_find_upgrades(
         )
     out["mode"] = "trade_only"
     out["equipment_slot"] = equip_slot
+    if securable_only:
+        out["buyout_steps"] = list(INSTANT_BUYOUT_STEPS)
+    return _with_trade_page(out, open_trade_page)
+
+
+REQ_KEYS = ("level", "str", "dex", "int")
+
+
+# The final click stays manual: GGG's hideout travel needs the player's signed-in trade
+# session, and poe2brain never automates purchases or stores session cookies.
+INSTANT_BUYOUT_STEPS: tuple[str, ...] = (
+    "Be in game (town or hideout) on the same account.",
+    "Open trade_url in a browser signed in to pathofexile.com.",
+    "Click 'Travel to Hideout' on the chosen listing; the game teleports you to the seller.",
+    "Click the seller's Merchant NPC, verify the mods, and buy: item price plus the Gold fee.",
+)
+
+
+def _with_trade_page(out: dict[str, Any], open_trade_page: bool) -> dict[str, Any]:
+    url = out.get("trade_url")
+    if open_trade_page and url:
+        from poe2brain.http import open_browser_handoff
+
+        out["browser_opened"] = open_browser_handoff(url)
     return out
 
 
@@ -655,6 +729,9 @@ def poe2_find_upgrades(
     include_unfinished: bool = False,
     stat_filters: list[str] | None = None,
     open_browser: bool = False,
+    unique: str | None = None,
+    req: dict | None = None,
+    weights: dict | None = None,
 ) -> dict[str, Any]:
     """Rank gains, rolls or value per Ex."""
     return common._safe_tool_call(
@@ -672,6 +749,10 @@ def poe2_find_upgrades(
             include_unfinished=include_unfinished,
             limit=limit,
             league=league,
+            unique_name=unique,
+            open_trade_page=open_browser,
+            rank_weights=weights,
+            **{f"max_{k}": int(v) for k, v in (req or {}).items() if k in REQ_KEYS},
         ),
         open_browser=open_browser or None,
     )

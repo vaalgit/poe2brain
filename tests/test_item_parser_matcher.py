@@ -938,3 +938,78 @@ def test_shopping_stat_thresholds_and_panel_defences() -> None:
     assert query["filters"]["equipment_filters"]["filters"] == {"ev": {"max": 600}}
     with pytest.raises(ValueError, match="positive"):
         build_natural_trade_query(category="Boots", max_price_exalted=0)
+
+
+def test_wearable_requirement_caps_and_unique_name_in_trade_query() -> None:
+    q = build_natural_trade_query(
+        category="Body Armour",
+        unique_name="The Rat Cage",
+        max_price_exalted=60,
+        max_required_level=49,
+        max_required_str=131,
+        max_required_dex=100,
+        max_required_int=29,
+        status="securable",
+        bundle=get_default_bundle(),
+    )["query"]
+    assert q["name"] == "The Rat Cage"
+    assert q["status"] == {"option": "securable"}
+    assert q["filters"]["type_filters"]["filters"]["rarity"] == {"option": "unique"}
+    assert q["filters"]["req_filters"]["filters"] == {
+        "lvl": {"max": 49},
+        "str": {"max": 131},
+        "dex": {"max": 100},
+        "int": {"max": 29},
+    }
+    with pytest.raises(ValueError, match="non-negative"):
+        build_natural_trade_query(category="Belt", max_required_level=-1)
+
+
+def test_direct_shopping_search_skips_pob_and_returns_buyout_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import poe2brain.http as http_mod
+    from poe2brain.mcp import common
+    from poe2brain.mcp import trade_tools as tt
+    from poe2brain.models.trade import PriceCheckResult
+
+    seen: dict[str, Any] = {}
+
+    class StubAdvisor:
+        def find_trade_candidates(self, **kwargs: Any) -> PriceCheckResult:
+            seen.update(kwargs)
+            return PriceCheckResult(
+                league="Conquerors of Wraeclast",
+                trade_url="https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/x",
+            )
+
+    class NoPob:
+        def load_build(self, *a: Any, **k: Any) -> None:
+            raise AssertionError("direct search must not load PoB2")
+
+    opened: list[str] = []
+    monkeypatch.setattr(tt, "require_international", lambda *_: None)
+    monkeypatch.setattr(common, "get_build_service", lambda: NoPob())
+    monkeypatch.setattr(
+        common,
+        "ensure_pob_slot_loaded",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("PoB2 consulted")),
+    )
+    monkeypatch.setattr(common, "get_trade_advisor", lambda: StubAdvisor())
+    monkeypatch.setattr(http_mod, "open_browser_handoff", lambda url: opened.append(url) or True)
+
+    out = tt.execute_find_upgrades(
+        equip_slot="Body Armour",
+        unique_name="The Rat Cage",
+        max_level=49,
+        max_int=29,
+        league="Conquerors of Wraeclast",
+        open_trade_page=True,
+    )
+    assert out["mode"] == "trade_only"
+    assert seen["unique_name"] == "The Rat Cage"
+    assert seen["max_required_level"] == 49 and seen["max_required_int"] == 29
+    assert seen["securable_only"] is True
+    assert out["buyout_steps"] and "Travel to Hideout" in " ".join(out["buyout_steps"])
+    assert out["browser_opened"] is True
+    assert opened == [out["trade_url"]]

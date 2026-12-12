@@ -36,6 +36,7 @@ from poe2brain.trade.stat_matcher import (
 if TYPE_CHECKING:
     from poe2brain.crafting.pool import ModPoolEngine
     from poe2brain.trade.economy import EconomyService
+    from poe2brain.trade.scan import TradeScanReport
     from poe2brain.trade.trade2_client import Trade2Client
 
 DumpTriageBucket = Literal[
@@ -292,15 +293,93 @@ class TradeAdvisor:
         min_spirit: int | None = None,
         securable_only: bool = True,
         limit: int = 10,
+        unique_name: str | None = None,
+        max_required_level: int | None = None,
+        max_required_str: int | None = None,
+        max_required_dex: int | None = None,
+        max_required_int: int | None = None,
     ) -> PriceCheckResult:
         """
         Search official PoE2 trade for equipment/gem upgrades matching natural-language
         constraints or PoB2 `SlotStatWeights`, returning priced `TradeListing` entries
         with ready-to-evaluate `.pob_item_text` for `GetMiscCalculator()`.
+
+        `unique_name` restricts to one Unique by its English name; `max_required_*` caps
+        drop items the character cannot equip yet.
         """
         validate_trade_budget(max_price_exalted)
         league = normalize_league_name(league)
+        payload = self.build_candidate_query(
+            slot_or_category=slot_or_category,
+            stat_filters_or_weights=stat_filters_or_weights,
+            max_price_exalted=max_price_exalted,
+            min_spirit=min_spirit,
+            securable_only=securable_only,
+            unique_name=unique_name,
+            max_required_level=max_required_level,
+            max_required_str=max_required_str,
+            max_required_dex=max_required_dex,
+            max_required_int=max_required_int,
+        )
+        return self._execute_trade2_query(
+            payload, league=league, securable_only=securable_only, limit=limit
+        )
+
+    def scan_trade_candidates(
+        self,
+        *,
+        weights: Mapping[str, float],
+        league: str = DEFAULT_LEAGUE,
+        securable_only: bool = True,
+        limit: int = 20,
+        max_searches: int | None = None,
+        target_listings: int | None = None,
+        **query_kwargs: Any,
+    ) -> TradeScanReport:
+        """Collect every matching listing (not just the first page) and rank by mod weights."""
+        from poe2brain.trade.scan import scan_trade_market
+
+        payload = self.build_candidate_query(securable_only=securable_only, **query_kwargs)
+        budget: dict[str, int] = {}
+        if max_searches is not None:
+            budget["max_searches"] = max_searches
+        if target_listings is not None:
+            budget["target_listings"] = target_listings
+        return scan_trade_market(
+            self._get_trade2(),
+            payload,
+            weights=weights,
+            league=league,
+            securable_only=securable_only,
+            limit=limit,
+            **budget,
+        )
+
+    def build_candidate_query(
+        self,
+        *,
+        slot_or_category: str | None = None,
+        stat_filters_or_weights: (
+            SlotStatWeights | Sequence[Any] | Mapping[str, Any] | None
+        ) = None,
+        max_price_exalted: float | None = None,
+        min_spirit: int | None = None,
+        securable_only: bool = True,
+        unique_name: str | None = None,
+        max_required_level: int | None = None,
+        max_required_str: int | None = None,
+        max_required_dex: int | None = None,
+        max_required_int: int | None = None,
+    ) -> dict[str, Any]:
+        """Build the trade2 payload used by `find_trade_candidates` and full-market scans."""
         status = "securable" if securable_only else "available"
+        wearable: dict[str, Any] = {
+            "unique_name": unique_name,
+            "max_required_level": max_required_level,
+            "max_required_str": max_required_str,
+            "max_required_dex": max_required_dex,
+            "max_required_int": max_required_int,
+        }
 
         if (
             isinstance(stat_filters_or_weights, Mapping)
@@ -324,6 +403,7 @@ class TradeAdvisor:
                     max_price_exalted=max_price_exalted,
                     status=status,
                     bundle=self._bundle,
+                    **wearable,
                 )
         else:
             payload = build_natural_trade_query(
@@ -333,6 +413,7 @@ class TradeAdvisor:
                 max_price_exalted=max_price_exalted,
                 status=status,
                 bundle=self._bundle,
+                **wearable,
             )
 
         query = payload["query"]
@@ -345,9 +426,7 @@ class TradeAdvisor:
             price["max"] = min(price.get("max", max_price_exalted), max_price_exalted)
             if "sort" not in payload or isinstance(stat_filters_or_weights, SlotStatWeights):
                 payload["sort"] = budget_sort(query, bundle=self._bundle)
-        return self._execute_trade2_query(
-            payload, league=league, securable_only=securable_only, limit=limit
-        )
+        return payload
 
     def _format_triage_label(self, item: ParsedItem, stack_size: int) -> str:
         if not item.identified:

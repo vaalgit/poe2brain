@@ -1546,6 +1546,10 @@ def build_natural_trade_query(
     min_ev: int | None = None,
     min_ar: int | None = None,
     max_price_exalted: float | None = None,
+    max_required_level: int | None = None,
+    max_required_str: int | None = None,
+    max_required_dex: int | None = None,
+    max_required_int: int | None = None,
     corrupted: bool | None = False,
     status: str = "securable",
     bundle: EE2Bundle | None = None,
@@ -1553,6 +1557,7 @@ def build_natural_trade_query(
     """
     Build a ready-to-POST `/api/trade2/search/poe2/<League>` payload from natural-language
     constraints or PoB2 `SlotStatWeights`. Emits `count min:1` when local/global IDs collide.
+    `max_required_*` caps map to trade2 `req_filters` so only wearable items are returned.
     """
     validate_trade_budget(max_price_exalted)
     if bundle is None:
@@ -1610,6 +1615,16 @@ def build_natural_trade_query(
         _set_filter("misc_filters", "corrupted", {"option": "true" if corrupted else "false"})
     if max_price_exalted is not None:
         _set_filter("trade_filters", "price", {"max": max_price_exalted})
+    for req_key, req_cap in (
+        ("lvl", max_required_level),
+        ("str", max_required_str),
+        ("dex", max_required_dex),
+        ("int", max_required_int),
+    ):
+        if req_cap is not None:
+            if req_cap < 0:
+                raise ValueError(f"Requirement cap {req_key!r} must be non-negative.")
+            _set_filter("req_filters", req_key, {"max": req_cap})
 
     for stat_q, min_v, max_v in _normalize_stat_constraints(stat_constraints):
         cands = resolve_natural_stat(stat_q, category=trade_cat, limit=1, bundle=bundle)

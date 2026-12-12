@@ -31,6 +31,12 @@ poe2 trade link --category boots --from-build build.xml --max-price 100ex --json
 - `from_build` accepts a PoB2 export or file. It measures balanced slot weights, prioritizes missing resistances and Spirit where applicable, and sets level and attribute limits. Verify an actual swap with PoB2. Explicit weights and bounds take precedence.
 - Public match counts cover candidates. The exact weighted query is in `prefilled_url`. When all three public groups are needed for hard constraints, the sample uses those groups and applies weights locally.
 
+## Direct Buyout & Whole-Market Scans
+
+- `poe2_find_upgrades` with `unique_name` (English) and/or `max_level`/`max_str`/`max_dex`/`max_int` runs a wearable Instant Buyout search (no PoB2) and returns `buyout_steps`; `open_trade_page` opens the results so the player clicks **Travel to Hideout** themselves — never automate the purchase.
+- `rank_weights` (`{"<mod text>": w}`; CLI `--weight "<mod>=<w>"`) scans the **whole** market past trade2's 100-id cap and returns `ranked` + price-sorted `value_frontier`. Markets above `target_listings` (default 300, `0`=off) are auto-tightened in weight order; report each `tightened` step. Use it whenever the user wants best value, not page 1.
+- Hand over `shortlist_url` (one `?q=` link listing exactly the top `limit` picks, weighted-sum sorted) or a row's `item_url` (that seller at that price); paste them whole — they run in the player's logged-in browser.
+
 ## Multi-Slot Budget Plans
 
 Use `poe2_plan_upgrades` to compare budgets against one offer set (reuse `listing_id` for dual-slot rings, report `constraints`/`rejection_counts`, refresh winning asks before buying). For CN/custom shortlists, pass `offers.json` (EN PoB2 text; optional `label`, `trade_url`, `required_level`, `price_amount`, `price_currency`, `gold_fee`):

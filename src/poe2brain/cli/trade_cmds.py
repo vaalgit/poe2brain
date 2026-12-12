@@ -853,6 +853,49 @@ def trade_upgrades_cmd(
         int, typer.Option("--limit", "-n", help="Max ranked listings to return.")
     ] = 10,
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
+    unique: Annotated[
+        str | None,
+        typer.Option("--unique", help="Search one Unique by English name (implies --no-pob)."),
+    ] = None,
+    max_level: Annotated[
+        int | None,
+        typer.Option("--max-level", help="Only items your character level can equip."),
+    ] = None,
+    max_str: Annotated[
+        int | None, typer.Option("--max-str", help="Maximum Strength requirement.")
+    ] = None,
+    max_dex: Annotated[
+        int | None, typer.Option("--max-dex", help="Maximum Dexterity requirement.")
+    ] = None,
+    max_int: Annotated[
+        int | None, typer.Option("--max-int", help="Maximum Intelligence requirement.")
+    ] = None,
+    open_trade_page: Annotated[
+        bool,
+        typer.Option(
+            "--open", help="Open the trade2 results page in your browser for Travel to Hideout."
+        ),
+    ] = False,
+    weight: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--weight",
+            help="Scan the WHOLE market and rank by mod weight, e.g. "
+            "'Level of all Minion Skills=30'. Repeat per stat.",
+        ),
+    ] = None,
+    max_searches: Annotated[
+        int | None,
+        typer.Option("--max-searches", help="Search budget for --weight market scans (24)."),
+    ] = None,
+    target: Annotated[
+        int | None,
+        typer.Option(
+            "--target",
+            help="Auto-tighten weighted mods until at most this many listings match "
+            "(default 300, 0=off).",
+        ),
+    ] = None,
     json_output: JsonOpt = False,
 ) -> None:
     """Query live trade2 for slot upgrades and rank candidates via PoB2 GetMiscCalculator()."""
@@ -872,9 +915,21 @@ def trade_upgrades_cmd(
             include_unfinished=include_unfinished,
             limit=limit,
             league=league,
+            unique_name=unique,
+            max_level=max_level,
+            max_str=max_str,
+            max_dex=max_dex,
+            max_int=max_int,
+            open_trade_page=open_trade_page,
+            rank_weights=weight,
+            max_searches=max_searches,
+            target_listings=target,
         )
 
     def _render(data: dict[str, Any]) -> None:
+        if data.get("mode") == "market_scan":
+            _render_market_scan(data)
+            return
         if data.get("unfinished"):
             _render_unfinished(data["unfinished"])
         if "candidates" in data:
@@ -920,8 +975,46 @@ def trade_upgrades_cmd(
                     + _ranking_text(lst),
                     markup=False,
                 )
+            for n, step in enumerate(data.get("buyout_steps", []), 1):
+                console.print(f"  {n}. {step}", markup=False)
 
     _run_cli(json_output, _compute, _render)
+
+
+def _render_market_scan(data: dict[str, Any]) -> None:
+    console.print(
+        f"[bold cyan]Market Scan — {data['equipment_slot']}[/bold cyan] "
+        f"{data.get('coverage_note', '')}",
+        markup=True,
+    )
+    for step in data.get("tightened", []):
+        state = "applied" if step["applied"] else "reverted (0 left)"
+        console.print(
+            f"  Tightened: {step['weight_key']} >= {step['min_value']}  "
+            f"{step['matches_before']} -> {step['matches_after']} listings [{state}]",
+            markup=False,
+        )
+    for title, rows in (
+        ("Top score", data.get("ranked", [])),
+        ("Value frontier (best score per price)", data.get("value_frontier", [])),
+    ):
+        console.print(f"[bold]{title}[/bold]")
+        for row in rows:
+            lst = row["listing"]
+            console.print(
+                f"  {row['score']:>7.1f}  {lst['price_amount']} {lst['price_currency']}"
+                f" (Gold fee={lst.get('fee')})  {lst.get('item_name') or ''} "
+                f"{lst['base_type']}",
+                markup=False,
+            )
+            console.print(f"           {' / '.join(lst['mod_lines'])}", markup=False)
+            if row.get("item_url"):
+                console.print(f"           This item: {row['item_url']}", markup=False)
+    if data.get("shortlist_url"):
+        console.print(f"[bold]Shortlist link[/bold] {data.get('shortlist_note', '')}")
+        console.print(f"  {data['shortlist_url']}", markup=False)
+    for n, step in enumerate(data.get("buyout_steps", []), 1):
+        console.print(f"  {n}. {step}", markup=False)
 
 
 @trade_app.command("plan")
