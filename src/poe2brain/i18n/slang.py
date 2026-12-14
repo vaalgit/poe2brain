@@ -118,10 +118,24 @@ ASCENDANCY_ZH_ALIASES = {
     "薩滿": "Shaman",
 }
 
+# Huntress beast companions as the CN/TW clients name them on a "伙伴：" gem.
+# Unique bosses keep their name when tamed; PoB2 then matches it with the Spirit %.
+COMPANION_ZH_ALIASES: dict[str, str] = {
+    "泽廓尔，碾压者": "Zekoa, the Headcrusher",
+    "澤廓爾，碾壓者": "Zekoa, the Headcrusher",
+    "神威银拳": "Mighty Silverfist",
+    "神威銀拳": "Mighty Silverfist",
+    "恐牙野猪": "Diretusk Boar",
+    "恐牙野豬": "Diretusk Boar",
+    "灾疫收割者": "Plague Harvester",
+    "災疫收割者": "Plague Harvester",
+}
+
 # Longest-match-first bilingual terms covering PoE2 classes, ascendancies,
 # mechanics, popular skills, chase uniques, currencies, crafting levers, and slang.
 ZH_TO_EN_ALIASES: dict[str, str] = {
     **ASCENDANCY_ZH_ALIASES,
+    **COMPANION_ZH_ALIASES,
     "女巫": "Witch",
     "魔巫": "Sorceress",
     "魔法师": "Sorceress",

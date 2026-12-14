@@ -431,3 +431,57 @@ def test_wegame_error_and_timeout_limits(status, code, timeout, delays) -> None:
         wegame._post_wegame_json(http, "GetSkills", {})
     assert [call.args[0] for call in sleep.call_args_list] == delays
     assert len(calls) == len(delays) + 1
+
+
+def _companion_skill(label: str, spirit: str, supports: tuple[str, ...] = ()) -> dict:
+    return {
+        "baseType": label,
+        "inventoryId": "SkillGem1",
+        "properties": [
+            {"name": "等级", "values": [["18", 0]]},
+            {"name": "保留", "values": [[f"{spirit}% [Spirit|精魂]", 0]]},
+        ],
+        "socketedItems": [{"baseType": name, "support": True} for name in supports],
+    }
+
+
+def test_cn_companions_resolve_to_the_beast_pob2_lists() -> None:
+    bundle = {
+        "skills": {
+            "skills": [
+                _companion_skill("伙伴：泽廓尔，碾压者", "47.4", ("快速攻击 II", "狂怒 III")),
+                _companion_skill("伙伴：恐牙野猪", "39"),
+                _companion_skill("伙伴：拉达菲克，枯骨冠军", "32.1", ("忠诚",)),
+                {"baseType": "跃击", "inventoryId": "SkillGem2"},
+            ]
+        },
+        "roleProfile": {"skills": [{"name": "leap_slam", "total_dps": "900000"}]},
+    }
+    root = ET.fromstring(wegame_bundle_to_pob2_xml(bundle)[0])
+    beasts = [b.get("id") for b in root.findall("./Build/BeastCompanion")]
+    assert beasts == [
+        "Metadata/Monsters/Quadrilla/QuadrillaBossMinion2",
+        "Metadata/Monsters/GoreCharger/GoreCharger",
+    ]
+    skills = root.findall(".//Skill")
+    first = [s.find("Gem") for s in skills]
+    assert [g.get("nameSpec") for g in first[:2]] == [
+        "Companion: Zekoa, the Headcrusher",
+        "Companion: Diretusk Boar",
+    ]
+    assert first[0].get("skillMinion") == beasts[0]
+    # A tamed rare keeps a random name: keep the link, but disabled so PoB2 does
+    # not fill it with the first listed beast.
+    assert skills[2].get("enabled") == "false"
+    assert first[2].get("skillMinion") is None
+    assert "companion_beast_unknown:拉达菲克，枯骨冠军" in root.find("Poe2Brain").get(
+        "unmodeled10Elements"
+    )
+    # roleProfile only measures player hits; the supported companion is the main skill.
+    assert root.find("Build").get("mainSocketGroup") == "1"
+
+
+def test_live_export_gem_flagged_not_live_is_kept() -> None:
+    bundle = {"skills": {"skills": [{"baseType": "圣焰羁绊", "inventoryId": "SkillGem1"}]}}
+    root = ET.fromstring(wegame_bundle_to_pob2_xml(bundle)[0])
+    assert root.find(".//Gem").get("nameSpec") == "Holyflame Link"

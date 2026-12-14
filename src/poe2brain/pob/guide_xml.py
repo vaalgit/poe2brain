@@ -544,6 +544,7 @@ def serialize_pob2_xml(
     unmodeled: Sequence[str],
     renamed_gems: Sequence[str],
     spectres: Sequence[str] | None = None,
+    beasts: Sequence[str] | None = None,
     preserve_quest_rewards: bool = False,
     author_notes: str = "",
 ) -> str:
@@ -555,11 +556,12 @@ def serialize_pob2_xml(
         f'mainSocketGroup="{main_group}" characterLevelAutoMode="false"'
     )
     lines = ['<?xml version="1.0" encoding="UTF-8"?>', "<PathOfBuilding2>"]
-    if spectres is None:
+    if spectres is None and not beasts:
         lines.append(f"{build}/>")
     else:
         lines.append(f"{build}>")
-        lines.extend(f"    <Spectre id={xml_quoteattr(sid)}/>" for sid in spectres)
+        lines.extend(f"    <Spectre id={xml_quoteattr(sid)}/>" for sid in spectres or ())
+        lines.extend(f"    <BeastCompanion id={xml_quoteattr(bid)}/>" for bid in beasts or ())
         lines.append("  </Build>")
     lines.extend(
         (

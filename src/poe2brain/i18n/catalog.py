@@ -78,6 +78,11 @@ class LocaleCatalog:
     gem_zh_to_en: dict[str, str]
     support_zh_to_en: dict[str, str]
     spectres: dict[str, tuple[str, str]]
+    # Beast companions: (id, name, companion Spirit %) by lowercase name and by Spirit %.
+    # Gems flagged not live; a live player export naming one proves it still exists.
+    unlisted_gems_by_en: dict[str, str]
+    companions: dict[str, list[tuple[str, str, float]]]
+    companions_by_spirit: dict[float, list[tuple[str, str, float]]]
     quests: list[dict[str, Any]]
     # Glossary & pure-Python script fallback tables built from entity_names
     zh_cn_to_zh_tw: dict[str, str]
@@ -120,6 +125,9 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
     gem_kind_by_en: dict[str, str] = {}
     gem_zh_to_en: dict[str, str] = {}
     spectres: dict[str, tuple[str, str]] = {}
+    unlisted_gems_by_en: dict[str, str] = {}
+    companions: dict[str, list[tuple[str, str, float]]] = {}
+    companions_by_spirit: dict[float, list[tuple[str, str, float]]] = {}
     quests: list[dict[str, Any]] = []
 
     entity_variants: dict[tuple[str, str, str], list[str]] = {}
@@ -297,6 +305,18 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
         for row in db.query_all("SELECT id, name FROM spectres"):
             sname = str(row["name"])
             spectres[sname.lower()] = (str(row["id"]), sname)
+        for row in db.query_all(
+            "SELECT id, name FROM gems WHERE is_live_poe2 = 0 AND name NOT IN "
+            "(SELECT name FROM gems WHERE is_live_poe2 = 1) ORDER BY id"
+        ):
+            unlisted_gems_by_en.setdefault(str(row["name"]).lower(), str(row["id"]))
+        for row in db.query_all(
+            "SELECT id, name, companion_spirit_pct FROM spectres "
+            "WHERE monster_category = 'Beast' AND companion_spirit_pct IS NOT NULL ORDER BY id"
+        ):
+            entry = (str(row["id"]), str(row["name"]), float(row["companion_spirit_pct"]))
+            companions.setdefault(entry[1].lower(), []).append(entry)
+            companions_by_spirit.setdefault(round(entry[2], 1), []).append(entry)
 
         for row in db.query_all(
             "SELECT quest_key, act_label, area, source, reward_kind, stat_text, options_json "
@@ -439,6 +459,9 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
         gem_zh_to_en=gem_zh_to_en,
         support_zh_to_en=support_zh_to_en,
         spectres=spectres,
+        unlisted_gems_by_en=unlisted_gems_by_en,
+        companions=companions,
+        companions_by_spirit=companions_by_spirit,
         quests=quests,
         zh_cn_to_zh_tw=zh_cn_to_zh_tw,
         zh_tw_to_zh_cn=zh_tw_to_zh_cn,

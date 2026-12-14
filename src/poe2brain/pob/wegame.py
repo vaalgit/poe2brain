@@ -620,6 +620,41 @@ def _skill_link_note(group: list[Mapping[str, Any]]) -> str:
     return " — ".join(link)
 
 
+COMPANION_GEM_ID = "Metadata/Items/Gems/SkillGemSummonBeast"
+
+
+def _companion_spirit_pct(raw_gem: Mapping[str, Any]) -> float | None:
+    """Spirit % a companion reserves, e.g. `保留: 47.4% [Spirit|精魂]` -> 47.4."""
+    for pname, val0 in _gem_properties(raw_gem.get("properties")):
+        if pname in {"保留", "Reservation"} and ("精魂" in val0 or "Spirit" in val0):
+            m = re.search(r"(\d+(?:\.\d+)?)\s*%", val0)
+            if m:
+                return round(float(m.group(1)), 1)
+    return None
+
+
+def _resolve_companion(
+    name: str, spirit_pct: float | None, catalog: LocaleCatalog
+) -> tuple[str, str] | None:
+    """Pick the beast variant PoB2 lists as a companion, matching PoB2's own import.
+
+    PoB2 matches the English name and the reserved Spirit %. Without a known name (a
+    tamed rare keeps its random name), only a unique Spirit % match is trusted.
+    """
+    named = catalog.companions.get(name.lower(), [])
+    for bid, bname, pct in named:
+        if spirit_pct is None or abs(pct - spirit_pct) < 0.05:
+            return bid, bname
+    if named:
+        return named[0][0], named[0][1]
+    if spirit_pct is not None:
+        same = {b[1]: b for b in catalog.companions_by_spirit.get(spirit_pct, [])}
+        if len(same) == 1:
+            bid, bname, _ = next(iter(same.values()))
+            return bid, bname
+    return None
+
+
 def _resolve_gem_entry(
     raw_gem: Mapping[str, Any],
     catalog: LocaleCatalog,
@@ -635,7 +670,10 @@ def _resolve_gem_entry(
 
     # Handle Companion / Spectre monster skills
     for prefix_re, is_companion in (
-        (re.compile(r"^(?:伴侣|驯兽|Companion)\s*[:：]\s*(.+)$", re.IGNORECASE), True),
+        (
+            re.compile(r"^(?:伙伴|夥伴|伴侣|驯兽|馴獸|Companion)\s*[:：]\s*(.+)$", re.IGNORECASE),
+            True,
+        ),
         (re.compile(r"^(?:幽魂|缚灵|Spectre)\s*[:：]\s*(.+)$", re.IGNORECASE), False),
     ):
         m_mon = prefix_re.match(raw_label)
@@ -643,12 +681,13 @@ def _resolve_gem_entry(
             mon_raw = m_mon.group(1).strip()
             mon_en = ZH_TO_EN_ALIASES.get(mon_raw) or mon_raw
             spec_hit = catalog.spectres.get(mon_en.lower())
-            gid = (
-                "Metadata/Items/Gems/SkillGemSummonBeast"
-                if is_companion
-                else "Metadata/Items/Gems/SkillGemSummonSpectre"
-            )
+            gid = COMPANION_GEM_ID if is_companion else "Metadata/Items/Gems/SkillGemSummonSpectre"
             label_prefix = "Companion" if is_companion else "Spectre"
+            if is_companion:
+                beast = _resolve_companion(mon_en, _companion_spirit_pct(raw_gem), catalog)
+                if beast:
+                    return gid, f"Companion: {beast[1]}", False, beast[0]
+                return gid, f"Companion: {mon_raw}", False, None
             if spec_hit:
                 return gid, f"{label_prefix}: {spec_hit[1]}", False, spec_hit[0]
             return gid, f"{label_prefix}: {mon_en}", False, None
@@ -676,6 +715,10 @@ def _resolve_gem_entry(
         gid = catalog.support_gems_by_en.get(low) or catalog.active_gems_by_en.get(low)
     else:
         gid = catalog.active_gems_by_en.get(low) or catalog.support_gems_by_en.get(low)
+    if not gid and not rename_map.get(low):
+        # The export comes from the live game, so a gem it names is live even when
+        # gamedata still flags it otherwise (e.g. Holyflame Link in 1.0).
+        gid = catalog.unlisted_gems_by_en.get(low)
 
     resolved_name = en_name.removesuffix(" Support")
     is_synthetic_1_0_gid = bool(gid) and not str(gid).startswith("Metadata/")
@@ -1235,6 +1278,7 @@ def wegame_bundle_to_pob2_xml(
             profile_rank[norm_p] = max(15, 80 - rank_i * 15)
 
     spectre_ids: list[str] = []
+    beast_ids: list[str] = []
     skill_groups_xml: list[str] = []
     seen_bare_actives: set[str] = set()
     best_group_idx = 1
@@ -1278,6 +1322,8 @@ def wegame_bundle_to_pob2_xml(
             seen_bare_actives.add(primary[0])
 
         gem_xml_rows: list[str] = []
+        group_companion = False
+        group_unknown_companion = False
         active_names_in_group: list[str] = []
         incomplete = False
         for g_pos, g_obj in enumerate(group):
@@ -1299,8 +1345,19 @@ def wegame_bundle_to_pob2_xml(
             )
             if g_pos == 0 and sp_flat and not is_item_granted:
                 demanded_spirit += sp_flat
-            if spec_id and spec_id not in spectre_ids:
+            if spec_id and gid == COMPANION_GEM_ID:
+                if spec_id not in beast_ids:
+                    beast_ids.append(spec_id)
+            elif spec_id and spec_id not in spectre_ids:
                 spectre_ids.append(spec_id)
+            if gid == COMPANION_GEM_ID and g_pos == 0:
+                if spec_id:
+                    group_companion = True
+                else:
+                    # PoB2 would fill an unknown companion with the first listed beast,
+                    # silently counting it twice; keep the link but leave it disabled.
+                    group_unknown_companion = True
+                    unmodeled_1_0.append(f"companion_beast_unknown:{name_spec.split(': ', 1)[-1]}")
             if not is_sup:
                 active_names_in_group.append(name_spec)
 
@@ -1346,6 +1403,10 @@ def wegame_bundle_to_pob2_xml(
                 re.IGNORECASE,
             )
         )
+        if group_companion and not group_prof_bonus and len(gem_xml_rows) > 1:
+            # WeGame's roleProfile only measures the player's own hits, never minions,
+            # so a supported companion would otherwise lose to any player attack.
+            group_prof_bonus = 80
         g_score = (
             (100 if chosen_kind == "active" else -30)
             + (-45 if is_utility else 0)
@@ -1353,17 +1414,28 @@ def wegame_bundle_to_pob2_xml(
             + len(gem_xml_rows) * 8
         )
         cur_group_idx = len(skill_groups_xml) + 1
-        if g_score > best_group_score:
+        if g_score > best_group_score and not group_unknown_companion:
             best_group_score = g_score
             best_group_idx = cur_group_idx
 
         source = None
         slot = None
-        if matched_grant:
+        # PoB2 rebuilds item-granted groups from the items it knows; it drops the group
+        # for a gem gamedata flags as not live, so keep that one as a plain group.
+        unlisted = primary[1].lower() not in catalog.active_gems_by_en and primary[
+            0
+        ] == catalog.unlisted_gems_by_en.get(primary[1].lower())
+        if matched_grant and not unlisted:
             g_iid, slot, g_name = matched_grant
             source = f"Item:{g_iid}:{g_name}"
         skill_groups_xml.append(
-            skill_xml(gem_xml_rows, main_active=main_active_idx, source=source, slot=slot)
+            skill_xml(
+                gem_xml_rows,
+                main_active=main_active_idx,
+                enabled=not group_unknown_companion,
+                source=source,
+                slot=slot,
+            )
         )
 
     active_ws = 1
@@ -1390,6 +1462,7 @@ def wegame_bundle_to_pob2_xml(
         character_name=char_name,
         main_group=best_group_idx,
         spectres=spectre_ids,
+        beasts=beast_ids,
         config=config_xml(quest_inputs, broken_faces),
         # talent_tree.quest_stats supplies the rewards. Missing stats give no proof of completion.
         preserve_quest_rewards=True,
