@@ -190,3 +190,51 @@ def test_cli_per_item_parsing() -> None:
         "Helmet": None,
         "Boots": None,
     }
+
+
+def _priced_query(price: dict) -> dict:
+    return {"query": {"filters": {"trade_filters": {"filters": {"price": price}}}}}
+
+
+class _RatesTrade:
+    def __init__(self, divine: float | None) -> None:
+        self.divine = divine
+
+    def _resolve_currency_rates(self, league: str):
+        return ({"divine": self.divine} if self.divine else {}), "test"
+
+
+def test_exalted_cap_is_pinned_to_exalted_on_trade2() -> None:
+    from poe2brain.trade.budget_offers import pin_exalted_price
+
+    query = _priced_query({"max": 1.0})
+    assert pin_exalted_price(query, _RatesTrade(120.0), "L") is None
+    assert query["query"]["filters"]["trade_filters"]["filters"]["price"] == {
+        "max": 1.0,
+        "option": "exalted",
+    }
+
+
+def test_cap_of_a_divine_or_more_adds_a_divine_query() -> None:
+    from poe2brain.trade.budget_offers import pin_exalted_price
+
+    query = _priced_query({"max": 300.0})
+    other = pin_exalted_price(query, _RatesTrade(120.0), "L")
+    assert other is not None
+    assert other["query"]["filters"]["trade_filters"]["filters"]["price"] == {
+        "max": 2.5,
+        "option": "divine",
+    }
+    assert query["query"]["filters"]["trade_filters"]["filters"]["price"]["option"] == "exalted"
+
+
+def test_explicit_currency_or_missing_rates_are_left_alone() -> None:
+    from poe2brain.trade.budget_offers import pin_exalted_price
+
+    query = _priced_query({"max": 2, "option": "divine"})
+    assert pin_exalted_price(query, _RatesTrade(120.0), "L") is None
+    assert query["query"]["filters"]["trade_filters"]["filters"]["price"] == {
+        "max": 2,
+        "option": "divine",
+    }
+    assert pin_exalted_price(_priced_query({"max": 500.0}), _RatesTrade(None), "L") is None

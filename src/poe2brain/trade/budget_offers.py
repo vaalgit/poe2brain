@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from copy import deepcopy
 from fractions import Fraction
 from itertools import combinations, islice, product, zip_longest
 from math import prod
@@ -145,6 +146,36 @@ def _shortlist(
     return selected
 
 
+def pin_exalted_price(
+    query: dict[str, Any], trade: Trade2Client, league: str
+) -> dict[str, Any] | None:
+    """Make an Exalted cap mean Exalted on Trade2, and cover Divine listings above 1 Divine.
+
+    Trade2 does not read a price filter without ``option`` as Exalted-equivalent: a
+    ``max: 1`` search returns 1 Chaos and 1 Chance listings worth several Exalted, so
+    every result fails the Exalted cap afterwards. ``option: exalted`` returns only
+    listings priced in Exalted, so a cap of at least 1 Divine also gets a Divine query.
+    Mutates ``query`` in place, so later deep copies (targeted queries) inherit the pin.
+    """
+    price = query.get("query", {}).get("filters", {}).get("trade_filters", {})
+    price = price.get("filters", {}).get("price")
+    if not price or price.get("option") is not None or price.get("max") is None:
+        return None
+    cap = float(price["max"])
+    price["option"] = "exalted"
+    try:
+        rates, _ = trade._resolve_currency_rates(league)
+        divine = float(rates.get("divine") or 0)
+    except Exception:  # noqa: BLE001 - fakes and offline clients have no rates
+        divine = 0.0
+    if divine <= 0 or cap < divine:
+        return None
+    other = deepcopy(query)
+    other_price = other["query"]["filters"]["trade_filters"]["filters"]["price"]
+    other_price.update(option="divine", max=round(cap / divine, 2))
+    return other
+
+
 def discover_budget_offers(
     svc: BuildService,
     trade: Trade2Client,
@@ -198,9 +229,12 @@ def discover_budget_offers(
             raise ValueError(f"PoB2 could not generate a trade query for {equip_slot!r}.")
         requirements = query["query"]["filters"].setdefault("req_filters", {"filters": {}})
         requirements["filters"]["lvl"] = {"max": level}
+        divine_query = pin_exalted_price(query, trade, league)
         # A build-wide scan gets one sample per slot. Reserve multiple price
         # sorts and targeted searches for an explicit shortlist.
         queries = [("broad", query)]
+        if divine_query is not None:
+            queries.append(("broad_divine", divine_query))
         if not automatic or include_unfinished:
             floors = (
                 svc.slot_resistance_floors(equip_slot, build_slot=slot) if len(slots) == 1 else {}
