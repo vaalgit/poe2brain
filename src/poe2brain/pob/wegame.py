@@ -40,6 +40,7 @@ from poe2brain.pob.guide_xml import (
     skill_xml,
     tree_xml,
 )
+from poe2brain.pob.quest_nodes import needs_quest_node_backfill, scan_quest_nodes
 from poe2brain.pob.slots import (
     CHARM_SLOTS,
     FLASK_SLOTS,
@@ -711,6 +712,19 @@ def _quest_config_inputs(
     quests: list[dict[str, Any]],
 ) -> tuple[list[tuple[str, str, str]], int | None]:
     """Match WeGame `quest_stats` into PoB2 `<Config>` inputs and `configBossFaceBroken`."""
+    inputs, broken_faces, _ = _match_quest_config(raw_quest_stats, quests)
+    return inputs, broken_faces
+
+
+def _match_quest_config(
+    raw_quest_stats: list[str],
+    quests: list[dict[str, Any]],
+) -> tuple[list[tuple[str, str, str]], int | None, list[str]]:
+    """Like `_quest_config_inputs`, plus reward lines no PoB2 quest toggle covers.
+
+    PoB2's quest list predates some 1.0 rewards (e.g. Gemcrust Skull's +40 Spirit); those
+    leftovers come back as English stat lines so callers can keep them as custom mods.
+    """
 
     def _stat_key_val(line: str) -> tuple[str, float]:
         clean = strip_inline_markup(line).strip()
@@ -722,6 +736,7 @@ def _quest_config_inputs(
         return tpl, val
 
     totals: dict[str, float] = {}
+    examples: dict[str, str] = {}
     broken_faces: int | None = None
     for q_raw in raw_quest_stats:
         key, val = _stat_key_val(str(q_raw))
@@ -729,6 +744,7 @@ def _quest_config_inputs(
             broken_faces = int(round(val))
         else:
             totals[key] = totals.get(key, 0.0) + val
+            examples.setdefault(key, canonical_item_modifier(strip_inline_markup(str(q_raw))))
 
     # Exact subset-sum decomposition for stacked additive permanent quests (e.g. Spirit quests
     # across Acts 1–6 summed into one WeGame line) — derived from `catalog.quests`.
@@ -811,7 +827,13 @@ def _quest_config_inputs(
                     break
             if chosen:
                 inputs.append((var, "string", chosen))
-    return inputs, broken_faces
+    leftover: list[str] = []
+    for key, val in totals.items():
+        if val <= 1e-6 or key not in examples:
+            continue
+        num = int(round(val)) if abs(val - round(val)) < 1e-6 else round(val, 2)
+        leftover.append(re.sub(r"\d+(?:\.\d+)?", str(num), examples[key].strip(), count=1))
+    return inputs, broken_faces, leftover
 
 
 def wegame_bundle_to_pob2_xml(
@@ -855,6 +877,26 @@ def wegame_bundle_to_pob2_xml(
         ws: [int(h) for h in specs.get(f"set{ws}") or [] if isinstance(h, (int, float))]
         for ws in WEAPON_SETS
     }
+    # 1.0 stores campaign rewards as hidden `QuestFlagRewardPassive*` nodes in the hashes and
+    # leaves `quest_stats` with only Broken Boss Faces; read the rewards back from the nodes.
+    raw_quests = [str(q) for q in (tt.get("quest_stats") or []) if str(q).strip()]
+    all_raw_nodes = list(dict.fromkeys(raw_hashes + [n for ids in set_nodes.values() for n in ids]))
+    quest_scan = scan_quest_nodes(all_raw_nodes, tt.get("skill_overrides") or {})
+    if quest_scan.node_ids:
+        if needs_quest_node_backfill(raw_quests):
+            raw_quests.extend(quest_scan.lines)
+            if notes is not None and quest_scan.resolved:
+                notes.append(
+                    f"Campaign rewards read from 1.0 quest-reward nodes "
+                    f"({len(quest_scan.node_ids)}): {', '.join(quest_scan.resolved)}"
+                )
+            for choice in quest_scan.unresolved_choices:
+                unmodeled_1_0.append(f"quest_choice_unknown:{choice}")
+        # PoB2 models these as Config toggles; they are not tree allocations.
+        raw_hashes = [n for n in raw_hashes if n not in quest_scan.node_ids]
+        set_nodes = {
+            ws: [n for n in ids if n not in quest_scan.node_ids] for ws, ids in set_nodes.items()
+        }
     all_tree_nodes, set_nodes = passive_allocations(tree, raw_hashes, set_nodes, unmodeled_1_0)
 
     str_nodes: list[str] = []
@@ -1328,8 +1370,10 @@ def wegame_bundle_to_pob2_xml(
     if demanded_spirit > 100 + shared_spirit + weapon_spirit[1]:
         active_ws = max(WEAPON_SETS, key=weapon_spirit.__getitem__)
 
-    raw_quests = [str(q) for q in (tt.get("quest_stats") or []) if str(q).strip()]
-    quest_inputs, broken_faces = _quest_config_inputs(raw_quests, catalog.quests)
+    quest_inputs, broken_faces, quest_leftovers = _match_quest_config(raw_quests, catalog.quests)
+    if quest_leftovers:
+        # 1.0 rewards PoB2's quest list does not have yet: keep their stats as custom mods.
+        custom_override_mods.extend(quest_leftovers)
 
     if custom_override_mods:
         quest_inputs.append(("customMods", "string", "\n".join(custom_override_mods)))

@@ -549,6 +549,7 @@ class BuildService:
     ) -> BuildStats:
         """Import official GGG OAuth `/character/poe2/{name}` JSON via PoB2 ImportTab."""
         self._sync_bridge_patch_overlay(slot=slot)
+        character_json = _backfill_quest_stats_json(character_json)
         params: dict[str, Any] = {"slot": slot, "characterJson": character_json}
         if name is not None:
             params["name"] = name
@@ -1511,3 +1512,18 @@ def _close_default_build_service() -> None:
 
 
 atexit.register(_close_default_build_service)
+
+
+def _backfill_quest_stats_json(character_json: str) -> str:
+    """Re-derive 1.0 campaign rewards (stored as hidden quest nodes) into `quest_stats`."""
+    import json
+
+    from poe2brain.pob.quest_nodes import backfill_character_quest_stats
+
+    try:
+        payload = json.loads(character_json)
+    except ValueError:
+        return character_json
+    if not isinstance(payload, dict) or backfill_character_quest_stats(payload) is None:
+        return character_json
+    return json.dumps(payload, ensure_ascii=False)
