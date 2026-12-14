@@ -13,7 +13,7 @@ ascent's picks, under its usual attribute, Spirit, main-skill and resistance rul
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from poe2brain.models.trade import BudgetObjective, BudgetOffer
@@ -24,6 +24,8 @@ from poe2brain.trade.trade2_client import Trade2Client
 
 DEFAULT_ROUNDS = 2
 MIN_GAIN = 0.5
+# A finite stand-in for "no price limit": Trade2 then sorts by PoB2's weighted sum only.
+UNCAPPED_EXALTED = 1_000_000.0
 DiscoverFn = Callable[..., tuple[list[BudgetOffer], dict[str, Any]]]
 
 
@@ -79,24 +81,42 @@ def combo_pool(
     return chosen
 
 
+def slot_caps(
+    equip_slots: Sequence[str],
+    per_item_max: float | Mapping[str, float | None] | None,
+) -> dict[str, float | None]:
+    """Per-slot Exalted caps. A number caps every slot; a mapping caps each one (None = any)."""
+    if isinstance(per_item_max, Mapping):
+        caps = {str(k): (None if v is None else float(v)) for k, v in per_item_max.items()}
+        slots = list(dict.fromkeys([*equip_slots, *caps]))
+        caps = {s: caps.get(s) for s in slots}
+    else:
+        cap = None if per_item_max is None else float(per_item_max)
+        caps = {s: cap for s in dict.fromkeys(equip_slots)}
+    for value in caps.values():
+        validate_trade_budget(value)
+    return caps
+
+
 def plan_per_item_upgrades(
     svc: BuildService,
     trade: Trade2Client,
     *,
     slot: str,
     equip_slots: Sequence[str],
-    per_item_max: float,
+    per_item_max: float | Mapping[str, float | None] | None,
     objective: BudgetObjective = "defence",
     league: str,
     floors: dict[str, float] | None = None,
     rounds: int = DEFAULT_ROUNDS,
     discover: DiscoverFn | None = None,
 ) -> dict[str, Any]:
-    """Pick at most one buy per slot, each at or under `per_item_max` Exalted."""
+    """Pick at most one buy per slot, each at or under its own cap (None = no price limit)."""
     if discover is None:
         from poe2brain.trade.budget_offers import discover_budget_offers as discover
-    validate_trade_budget(per_item_max)
-    slots = list(dict.fromkeys(equip_slots))
+    caps = slot_caps(equip_slots, per_item_max)
+    limit = {s: UNCAPPED_EXALTED if c is None else c for s, c in caps.items()}
+    slots = list(caps)
     if not slots:
         raise ValueError("Choose the equipment slots to plan.")
     if rounds < 1:
@@ -121,14 +141,14 @@ def plan_per_item_upgrades(
                     trade,
                     slot=work,
                     equip_slots=[equip_slot],
-                    budgets=[per_item_max],
+                    budgets=[limit[equip_slot]],
                     objective=objective,
                     league=league,
                 )
                 offers = [
                     o
                     for o in offers
-                    if o.price_exalted is not None and o.price_exalted <= per_item_max
+                    if o.price_exalted is not None and o.price_exalted <= limit[equip_slot]
                 ]
                 for offer in offers:
                     pools[equip_slot].setdefault(offer.listing_id, offer)
@@ -171,7 +191,7 @@ def plan_per_item_upgrades(
         svc,
         slot=slot,
         offers=final_offers,
-        budgets=[round(per_item_max * len(slots), 4)],
+        budgets=[round(sum(limit.values()), 4)],
         objective=objective,
         floors=floors,
     )
@@ -180,7 +200,7 @@ def plan_per_item_upgrades(
         "offer_source": {
             "kind": "per_item_coordinate_ascent",
             "league": league,
-            "per_item_max_exalted": per_item_max,
+            "per_item_max_exalted": caps,
             "rounds": trace,
             "ascent_picks": equipped,
             "offers_per_slot_in_joint_search": top,

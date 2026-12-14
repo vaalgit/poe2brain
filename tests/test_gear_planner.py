@@ -150,3 +150,43 @@ def test_rejects_bad_inputs() -> None:
             FakeService(), object(), slot="main", equip_slots=["Helmet"], per_item_max=1.0,  # type: ignore[arg-type]
             league="Standard", rounds=0, discover=_discover,
         )
+
+
+def test_slot_caps_per_slot_and_uncapped() -> None:
+    assert gp.slot_caps(["Helmet", "Gloves"], 2) == {"Helmet": 2.0, "Gloves": 2.0}
+    assert gp.slot_caps(["Helmet"], None) == {"Helmet": None}
+    assert gp.slot_caps(["Helmet"], {"Gloves": 3, "Helmet": None}) == {
+        "Helmet": None,
+        "Gloves": 3.0,
+    }
+    with pytest.raises(ValueError):
+        gp.slot_caps(["Helmet"], {"Helmet": -1})
+
+
+def test_uncapped_slot_reaches_pricey_listing(captured: dict[str, Any]) -> None:
+    out = gp.plan_per_item_upgrades(
+        FakeService(),
+        object(),  # type: ignore[arg-type]
+        slot="main",
+        equip_slots=["Gloves"],
+        per_item_max={"Gloves": None, "Helmet": 1},
+        league="Standard",
+        discover=_discover,
+    )
+    ids = {o.listing_id for o in captured["offers"]}
+    assert "G_pricey" in ids  # Gloves have no price limit
+    assert out["offer_source"]["per_item_max_exalted"] == {"Gloves": None, "Helmet": 1.0}
+    assert out["offer_source"]["ascent_picks"]["Gloves"] == "G_pricey"
+
+
+def test_cli_per_item_parsing() -> None:
+    from poe2brain.cli.trade_cmds import _parse_per_item
+
+    assert _parse_per_item(None) is None
+    assert _parse_per_item(["1"]) == "1"
+    assert _parse_per_item(["any"]) == "any"
+    assert _parse_per_item(["Gloves=3", "Helmet", "Boots="]) == {
+        "Gloves": "3",
+        "Helmet": None,
+        "Boots": None,
+    }

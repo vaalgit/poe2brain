@@ -1017,6 +1017,21 @@ def _render_market_scan(data: dict[str, Any]) -> None:
         console.print(f"  {n}. {step}", markup=False)
 
 
+def _parse_per_item(entries: list[str] | None) -> str | dict[str, str | None] | None:
+    """`1` caps every slot; `Gloves=3` / `Helmet` (no limit) cap slots one by one."""
+    if not entries:
+        return None
+    if len(entries) == 1 and "=" not in entries[0] and (
+        entries[0].strip().lower() == "any" or entries[0].strip()[:1].isdigit()
+    ):
+        return entries[0]
+    caps: dict[str, str | None] = {}
+    for entry in entries:
+        name, sep, value = entry.partition("=")
+        caps[name.strip()] = value.strip() or None if sep else None
+    return caps
+
+
 @trade_app.command("plan")
 def trade_plan_cmd(
     budget: Annotated[
@@ -1044,10 +1059,10 @@ def trade_plan_cmd(
         str, typer.Option("--league", help="League for live international listings.")
     ] = DEFAULT_LEAGUE,
     per_item: Annotated[
-        str | None,
+        list[str] | None,
         typer.Option(
             "--per-item",
-            help="Cap each purchase (Ex/Div) and re-measure PoB2 weights after every buy.",
+            help="Cap each buy: 1 (all slots), Gloves=3, Helmet (no limit) or any. Repeat.",
         ),
     ] = None,
     json_output: JsonOpt = False,
@@ -1073,16 +1088,17 @@ def trade_plan_cmd(
             floors=floors or None,
             objective=objective,
             league=league,
-            per_item=per_item,
+            per_item=_parse_per_item(per_item),
         )
 
     def _render(data: dict[str, Any]) -> None:
         source = data["offer_source"]
         if source["kind"] == "per_item_coordinate_ascent":
-            console.print(
-                f"Per-item cap {source['per_item_max_exalted']:g} Ex in {source['league']}",
-                markup=False,
+            caps = ", ".join(
+                f"{s} {'any' if c is None else f'{c:g} Ex'}"
+                for s, c in source["per_item_max_exalted"].items()
             )
+            console.print(f"Per-item caps in {source['league']}: {caps}", markup=False)
             for row in source["rounds"]:
                 gain = row["best_gain"]
                 console.print(

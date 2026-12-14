@@ -217,7 +217,7 @@ def execute_plan_upgrades(
     objective: BudgetObjective = "dps",
     include_unfinished: bool = False,
     league: str = DEFAULT_LEAGUE,
-    per_item: float | str | None = None,
+    per_item: float | str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from poe2brain.pob.budget import plan_budget_upgrades
     from poe2brain.trade.budget_offers import CN_PLAN_HINT, discover_budget_offers
@@ -273,7 +273,7 @@ def execute_plan_upgrades(
 
 def _execute_per_item_plan(
     *,
-    per_item: float | str,
+    per_item: float | str | dict[str, Any],
     floors: dict[str, float] | None,
     offers: list[BudgetOffer] | None,
     equip_slots: list[str] | None,
@@ -288,17 +288,32 @@ def _execute_per_item_plan(
 
     if offers is not None or include_unfinished:
         raise ValueError("per_item plans search live listings for the chosen equip_slots only.")
-    if not equip_slots:
-        raise ValueError("per_item plans need equip_slots, e.g. Helmet, Gloves, Body Armour.")
     require_international("Live per-item upgrade listings", CN_PLAN_HINT)
-    (cap,) = _resolve_plan_budgets_exalted([per_item], league=league)
+    cap: float | dict[str, float | None] | None
+    if isinstance(per_item, dict):
+        # {"Helmet": 1, "Gloves": null}: a blank/None/"any" cap means no price limit.
+        cap = {
+            str(k): (
+                None
+                if v is None or str(v).strip().lower() in ("", "any", "none")
+                else _resolve_plan_budgets_exalted([v], league=league)[0]
+            )
+            for k, v in per_item.items()
+        }
+    elif str(per_item).strip().lower() in ("", "any", "none"):
+        cap = None
+    else:
+        (cap,) = _resolve_plan_budgets_exalted([per_item], league=league)
+    slots = list(dict.fromkeys([*(equip_slots or []), *(cap if isinstance(cap, dict) else [])]))
+    if not slots:
+        raise ValueError("per_item plans need equip_slots, e.g. Helmet, Gloves, Body Armour.")
     svc = common.get_build_service()
     common.ensure_pob_slot_loaded(svc, slot=slot)
     return plan_per_item_upgrades(
         svc,
         common.get_trade2_client(),
         slot=slot,
-        equip_slots=equip_slots,
+        equip_slots=slots,
         per_item_max=cap,
         objective=objective,
         league=league,
@@ -815,7 +830,7 @@ def poe2_plan_upgrades(
     league: str = DEFAULT_LEAGUE,
     open_browser: bool = False,
     floors: dict[str, float] | None = None,
-    per_item: float | None = None,
+    per_item: dict | None = None,
 ) -> dict[str, Any]:
     """Rank slots by PoB2 gain. Ex/Div budgets."""
     return common._safe_tool_call(
