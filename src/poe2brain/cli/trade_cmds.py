@@ -1043,6 +1043,13 @@ def trade_plan_cmd(
     league: Annotated[
         str, typer.Option("--league", help="League for live international listings.")
     ] = DEFAULT_LEAGUE,
+    per_item: Annotated[
+        str | None,
+        typer.Option(
+            "--per-item",
+            help="Cap each purchase (Ex/Div) and re-measure PoB2 weights after every buy.",
+        ),
+    ] = None,
     json_output: JsonOpt = False,
 ) -> None:
     """Find the best PoB2 gear combination from the sampled offers for each budget."""
@@ -1066,11 +1073,25 @@ def trade_plan_cmd(
             floors=floors or None,
             objective=objective,
             league=league,
+            per_item=per_item,
         )
 
     def _render(data: dict[str, Any]) -> None:
         source = data["offer_source"]
-        if source["kind"] == "international_trade2":
+        if source["kind"] == "per_item_coordinate_ascent":
+            console.print(
+                f"Per-item cap {source['per_item_max_exalted']:g} Ex in {source['league']}",
+                markup=False,
+            )
+            for row in source["rounds"]:
+                gain = row["best_gain"]
+                console.print(
+                    f"  round {row['round']}  {row['equipment_slot']}  "
+                    f"{row['offers_sampled']} sampled"
+                    + (f"  best {gain:+,.1f}" if gain is not None else "  no gain"),
+                    markup=False,
+                )
+        elif source["kind"] == "international_trade2":
             console.print(f"International buyout sample in {source['league']}", markup=False)
             for search in source["searches"]:
                 count = f"{search['market_matches']:,}" + (

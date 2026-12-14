@@ -217,10 +217,22 @@ def execute_plan_upgrades(
     objective: BudgetObjective = "dps",
     include_unfinished: bool = False,
     league: str = DEFAULT_LEAGUE,
+    per_item: float | str | None = None,
 ) -> dict[str, Any]:
     from poe2brain.pob.budget import plan_budget_upgrades
     from poe2brain.trade.budget_offers import CN_PLAN_HINT, discover_budget_offers
 
+    if per_item is not None:
+        return _execute_per_item_plan(
+            per_item=per_item,
+            floors=floors,
+            offers=offers,
+            equip_slots=equip_slots,
+            include_unfinished=include_unfinished,
+            slot=slot,
+            objective=objective,
+            league=league,
+        )
     if budgets is None and (not offers or any(o.price_exalted is not None for o in offers)):
         raise ValueError("A budget is required for priced items and live searches")
     ex_budgets = (
@@ -257,6 +269,41 @@ def execute_plan_upgrades(
         svc, slot=slot, offers=offers, budgets=ex_budgets, objective=objective, floors=floors
     )
     return {**report.model_dump(mode="json"), "offer_source": source}
+
+
+def _execute_per_item_plan(
+    *,
+    per_item: float | str,
+    floors: dict[str, float] | None,
+    offers: list[BudgetOffer] | None,
+    equip_slots: list[str] | None,
+    include_unfinished: bool,
+    slot: str,
+    objective: BudgetObjective,
+    league: str,
+) -> dict[str, Any]:
+    """Cap every purchase separately and re-measure PoB2 weights after each tentative buy."""
+    from poe2brain.trade.budget_offers import CN_PLAN_HINT
+    from poe2brain.trade.gear_planner import plan_per_item_upgrades
+
+    if offers is not None or include_unfinished:
+        raise ValueError("per_item plans search live listings for the chosen equip_slots only.")
+    if not equip_slots:
+        raise ValueError("per_item plans need equip_slots, e.g. Helmet, Gloves, Body Armour.")
+    require_international("Live per-item upgrade listings", CN_PLAN_HINT)
+    (cap,) = _resolve_plan_budgets_exalted([per_item], league=league)
+    svc = common.get_build_service()
+    common.ensure_pob_slot_loaded(svc, slot=slot)
+    return plan_per_item_upgrades(
+        svc,
+        common.get_trade2_client(),
+        slot=slot,
+        equip_slots=equip_slots,
+        per_item_max=cap,
+        objective=objective,
+        league=league,
+        floors=floors,
+    )
 
 
 def execute_price_history(
@@ -729,7 +776,6 @@ def poe2_find_upgrades(
     include_unfinished: bool = False,
     stat_filters: list[str] | None = None,
     open_browser: bool = False,
-    unique: str | None = None,
     req: dict | None = None,
     weights: dict | None = None,
 ) -> dict[str, Any]:
@@ -749,7 +795,7 @@ def poe2_find_upgrades(
             include_unfinished=include_unfinished,
             limit=limit,
             league=league,
-            unique_name=unique,
+            unique_name=(req or {}).get("unique"),
             open_trade_page=open_browser,
             rank_weights=weights,
             **{f"max_{k}": int(v) for k, v in (req or {}).items() if k in REQ_KEYS},
@@ -769,11 +815,13 @@ def poe2_plan_upgrades(
     league: str = DEFAULT_LEAGUE,
     open_browser: bool = False,
     floors: dict[str, float] | None = None,
+    per_item: float | None = None,
 ) -> dict[str, Any]:
     """Rank slots by PoB2 gain. Ex/Div budgets."""
     return common._safe_tool_call(
         lambda: execute_plan_upgrades(
             budgets=budgets,
+            per_item=per_item,
             floors=floors,
             offers=offers,
             equip_slots=equip_slots,

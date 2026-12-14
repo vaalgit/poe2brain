@@ -33,8 +33,8 @@ poe2 trade link --category boots --from-build build.xml --max-price 100ex --json
 
 ## Direct Buyout & Whole-Market Scans
 
-- `poe2_find_upgrades` with `unique_name` (English) and/or `max_level`/`max_str`/`max_dex`/`max_int` runs a wearable Instant Buyout search (no PoB2) and returns `buyout_steps`; `open_trade_page` opens the results so the player clicks **Travel to Hideout** themselves — never automate the purchase.
-- `rank_weights` (`{"<mod text>": w}`; CLI `--weight "<mod>=<w>"`) scans the **whole** market past trade2's 100-id cap and returns `ranked` + price-sorted `value_frontier`. Markets above `target_listings` (default 300, `0`=off) are auto-tightened in weight order; report each `tightened` step. Use it whenever the user wants best value, not page 1.
+- `poe2_find_upgrades` with `req={"unique":"<English name>","level":N,"str":N,"dex":N,"int":N}` (CLI `--unique`, `--max-level/str/dex/int`) runs a wearable Instant Buyout search (no PoB2) and returns `buyout_steps`; `open_browser` (CLI `--open`) opens the results so the player clicks **Travel to Hideout** themselves — never automate the purchase.
+- `weights` (`{"<mod text>": w}`; CLI `--weight "<mod>=<w>"`) scans the **whole** market past trade2's 100-id cap and returns `ranked` + price-sorted `value_frontier`. Markets above `--target` (default 300, `0`=off) are auto-tightened in weight order; report each `tightened` step. Use it whenever the user wants best value, not page 1.
 - Hand over `shortlist_url` (one `?q=` link listing exactly the top `limit` picks, weighted-sum sorted) or a row's `item_url` (that seller at that price); paste them whole — they run in the player's logged-in browser.
 
 ## Multi-Slot Budget Plans
@@ -46,6 +46,7 @@ Use `poe2_plan_upgrades` to compare budgets against one offer set (reuse `listin
 ```
 
 - For owned items omit `price_exalted` and use `poe2_plan_upgrades(offers=items, floors={"Life":4000})` or `poe2 trade plan --offers owned.json --floor Life=4000`. Custom floors replace resistance/EHP non-regression. Read `floor_checks` for the raw winner, binding constraints and fewest-slot repair.
+- Per-item caps ("best 3 pieces at 1 Ex each"): `poe2_plan_upgrades(equip_slots=[...], per_item=1, objective="defence")` or `poe2 trade plan --equip-slot Helmet --equip-slot Gloves --per-item 1 --objective defence`. Each round re-measures PoB2 slot weights on a scratch build already wearing the earlier tentative buys (a capped resistance stops being weighted on the next slot), runs the native discovery, and equips the best measured listing. The ascent's picks plus the top single-item gains then go through the normal joint search. Report `offer_source.rounds` and `ascent_picks`; calibrate the PoB2 build to the in-game panel first or the weights are wrong.
 
 ## Links, Regex, Arbitrage, Tablets & Relics
 
