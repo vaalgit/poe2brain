@@ -429,7 +429,7 @@ def normalize_zh_item_clipboard(raw_text: str) -> str:
             out_lines.append(ZH_TO_EN_ALIASES[s])
             continue
 
-        # Normalize mod tags such as (破裂) / (褻瀆) / (符文) / (基底)
+        # Normalize mod tags such as (破裂) / (褻瀆) / (符文) / (基底) / (已工藝)
         norm_line = (
             line.replace("(破裂)", "(fractured)")
             .replace("（破裂）", "(fractured)")
@@ -441,6 +441,14 @@ def normalize_zh_item_clipboard(raw_text: str) -> str:
             .replace("(固定詞綴)", "(implicit)")
             .replace("(基底)", "(implicit)")
             .replace("(附魔)", "(enchant)")
+            .replace("(已工藝)", "(crafted)")
+            .replace("（已工藝）", "(crafted)")
+            .replace("(已工艺)", "(crafted)")
+            .replace("（已工艺）", "(crafted)")
+            .replace("(工藝)", "(crafted)")
+            .replace("（工藝）", "(crafted)")
+            .replace("(工艺)", "(crafted)")
+            .replace("（工艺）", "(crafted)")
         )
         out_lines.append(norm_line)
 

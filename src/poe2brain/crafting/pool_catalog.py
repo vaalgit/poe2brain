@@ -502,6 +502,7 @@ class CraftingMod:
     fractured: bool = False
     is_desecrated: bool = False
     is_abyss_mark: bool = False
+    crafted: bool = False
 
     @classmethod
     def from_entry(
@@ -510,6 +511,7 @@ class CraftingMod:
         *,
         fractured: bool = False,
         is_desecrated: bool | None = None,
+        crafted: bool = False,
     ) -> CraftingMod:
         desec = is_desecrated if is_desecrated is not None else (entry.source_pool == "desecrated")
         return cls(
@@ -529,6 +531,7 @@ class CraftingMod:
                 "Mark of the Abyssal Lord" in entry.stat_text
                 or entry.mod_id == MARK_OF_ABYSS_MOD_ID
             ),
+            crafted=crafted,
         )
 
 
@@ -586,6 +589,14 @@ class CraftingState:
         return any(m.is_desecrated for m in self.mods)
 
     @property
+    def crafted_count(self) -> int:
+        return sum(1 for m in self.mods if m.crafted)
+
+    @property
+    def has_crafted(self) -> bool:
+        return any(m.crafted for m in self.mods)
+
+    @property
     def has_abyss_mark(self) -> bool:
         return any(m.is_abyss_mark for m in self.mods)
 
@@ -634,6 +645,15 @@ class PoolEvalResult:
     matching_tiers: tuple[ModEntry, ...]
     notes: str = ""
     warnings: tuple[str, ...] = ()
+
+
+# mod_tiers pools whose entries are only ever granted by a guaranteed (Crafted) currency.
+_GUARANTEED_POOLS = frozenset({"essence", "perfect_essence", "liquid"})
+
+
+def _is_crafted_mod(pmod: Any) -> bool:
+    """Whether a parsed item line is a Crafted modifier (`(crafted)`/`(已工藝)` tag or header)."""
+    return pmod.domain == ModDomain.CRAFTED or "Crafted" in (pmod.tags or ())
 
 
 def _norm_key(text: str) -> str:
@@ -705,6 +725,16 @@ class PoolCatalog:
 
     def close(self) -> None:
         self._conn.close()
+
+    def keyword_definition(self, keyword_id: str) -> str | None:
+        """Return GGG's synced `keywords.definition_clean` text (None when absent)."""
+        try:
+            row = self._conn.execute(
+                "SELECT definition_clean FROM keywords WHERE id = ?", (keyword_id,)
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        return row["definition_clean"] if row else None
 
     def _load_levers(self) -> None:
         rows = self._conn.execute("SELECT * FROM crafting_levers ORDER BY name").fetchall()
@@ -1455,6 +1485,9 @@ class PoolCatalog:
                 score = 0.0
                 if pmod_domain == ModDomain.DESECRATED:
                     score += 120.0 if m.source_pool == "desecrated" else 40.0
+                elif pmod_domain == ModDomain.CRAFTED:
+                    # Crafted mods come from guaranteed Essence/Alloy/Liquid grants.
+                    score += 120.0 if m.source_pool in _GUARANTEED_POOLS else 60.0
                 else:
                     if m.source_pool == "normal":
                         score += 100.0
@@ -1529,7 +1562,8 @@ class PoolCatalog:
         eff_pmods = [
             pm
             for pm in item.mods
-            if pm.domain in (ModDomain.EXPLICIT, ModDomain.FRACTURED, ModDomain.DESECRATED)
+            if pm.domain
+            in (ModDomain.EXPLICIT, ModDomain.FRACTURED, ModDomain.DESECRATED, ModDomain.CRAFTED)
         ]
         idx_pm = 0
         while idx_pm < len(eff_pmods):
@@ -1574,6 +1608,7 @@ class PoolCatalog:
                                         chosen_combo,
                                         fractured=(pmod.domain == ModDomain.FRACTURED),
                                         is_desecrated=(pmod.domain == ModDomain.DESECRATED),
+                                        crafted=_is_crafted_mod(pmod),
                                     )
                                 )
                                 idx_pm += 2
@@ -1599,6 +1634,7 @@ class PoolCatalog:
                         chosen,
                         fractured=(pmod.domain == ModDomain.FRACTURED),
                         is_desecrated=(pmod.domain == ModDomain.DESECRATED),
+                        crafted=_is_crafted_mod(pmod),
                     )
                 )
             else:
@@ -1620,6 +1656,7 @@ class PoolCatalog:
                         stat_text=pmod.raw_text,
                         fractured=(pmod.domain == ModDomain.FRACTURED),
                         is_desecrated=(pmod.domain == ModDomain.DESECRATED),
+                        crafted=_is_crafted_mod(pmod),
                     )
                 )
             idx_pm += 1

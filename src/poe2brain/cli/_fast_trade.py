@@ -1671,6 +1671,10 @@ def _parse_mod_header_fast(
     if kind.startswith("Fractured"):
         domain = "fractured"
         kind = kind[len("Fractured") :].strip()
+        if kind.startswith("Crafted"):
+            # Essence of the Breach: a Fractured Crafted modifier counts toward the crafted cap.
+            kind = kind[len("Crafted") :].strip()
+            tags.append("Crafted")
     elif kind.startswith("Desecrated"):
         domain = "desecrated"
         kind = kind[len("Desecrated") :].strip()

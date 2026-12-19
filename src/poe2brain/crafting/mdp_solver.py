@@ -127,10 +127,14 @@ def _pooled_whittle(
 
 # Abstract MDP state tuple:
 # (rarity_int, hit_mask, blocked_mask, P, S, has_desecrated, has_fractured,
-#  locked_hit_mask, whittle_minimum, no_tags)
+#  locked_hit_mask, whittle_minimum, no_tags, crafted_mask)
 # where rarity_int in {0: NORMAL, 1: MAGIC, 2: RARE}, and has_desecrated in
 # {0: none, 1: desecrated_junk_prefix, 2: desecrated_junk_suffix, 3 + i: desecrated target i}.
-MdpState = tuple[int, int, int, int, int, int, bool, int, Whittle, tuple[str, ...]]
+# crafted_mask bit i marks target i as the item's Crafted modifier (Essence/Alloy grant); bit k
+# marks a non-target Crafted modifier carried in from an imported item. GGG allows only
+# `crafted_modifier_limit()` Crafted modifiers per item, so a full mask refuses every
+# Essence/Alloy until a removal clears the crafted target.
+MdpState = tuple[int, int, int, int, int, int, bool, int, Whittle, tuple[str, ...], int]
 
 _RARITY_TO_INT: dict[ItemRarity, int] = {
     ItemRarity.NORMAL: 0,
@@ -144,6 +148,11 @@ _INT_TO_RARITY: tuple[ItemRarity, ...] = (
 )
 
 _DESEC_TARGET = 3
+
+
+def _drop_whittle(st: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Return `st` with its whittle-minimum slot canonicalized to False."""
+    return (*st[:8], False, *st[9:])
 
 
 def _fracture_pool(state: tuple[int, ...] | MdpState, rule: CurrencyRule) -> tuple[int, int]:
@@ -467,18 +476,7 @@ class MdpSolution:
         sid = self.state_to_id.get(abs_state)
         if sid is None and abs_state[8]:
             sid = self.state_to_id.get(
-                (
-                    abs_state[0],
-                    abs_state[1],
-                    abs_state[2],
-                    abs_state[3],
-                    abs_state[4],
-                    abs_state[5],
-                    abs_state[6],
-                    abs_state[7],
-                    False,
-                    abs_state[9],
-                )
+                _drop_whittle(abs_state)
             )
         if sid is None or sid == _TERM_ID:
             return None
@@ -567,18 +565,7 @@ class MdpSolution:
             nid = self.state_to_id.get(nxt_st)
             if nid is None and nxt_st[8]:
                 nid = self.state_to_id.get(
-                    (
-                        nxt_st[0],
-                        nxt_st[1],
-                        nxt_st[2],
-                        nxt_st[3],
-                        nxt_st[4],
-                        nxt_st[5],
-                        nxt_st[6],
-                        nxt_st[7],
-                        False,
-                        nxt_st[9],
-                    )
+                    _drop_whittle(nxt_st)
                 )
             v_nxt = self.values[nid] if nid is not None else self.restart_cost_ex
             if not math.isfinite(v_nxt):
@@ -654,6 +641,8 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         self.specs = list(specs)
         self.k = len(specs)
         self.full_hit_mask = (1 << self.k) - 1
+        self._crafted_junk_bit = 1 << self.k
+        self.crafted_limit: int | None = engine.kernel.crafted_limit
         self.price_book = price_book
         self.base_cost_ex = base_cost_ex
         self.can_restart = can_restart
@@ -803,6 +792,13 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             a for a in self.actions if a.kind == OperatorKind.DESECRATION_BONE
         ]
 
+    def _crafted_cap_reached(self, crafted_mask: int) -> bool:
+        return self.crafted_limit is not None and crafted_mask.bit_count() >= self.crafted_limit
+
+    def _adds_crafted(self, act: MdpAction) -> bool:
+        spec = self.engine.kernel.operator_for(act.lever)
+        return spec is not None and spec.rule.adds_crafted
+
     def _min_hit_req_lvl(self, hit_mask: int, locked_hit_mask: int) -> int:
         lvls = [
             self.spec_hit_req_lvls[i]
@@ -833,6 +829,14 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                     1 if mod.affix_side == AffixSide.PREFIX else 2,
                 )
 
+        crafted_mask = 0
+        for mod in state.mods:
+            if mod.crafted:
+                crafted_mask |= next(
+                    (1 << i for i, ids in enumerate(self.spec_ids) if mod.mod_id in ids),
+                    self._crafted_junk_bit,
+                )
+
         rarity_int = _RARITY_TO_INT.get(state.rarity, 2)
         can_whittle = _whittle_minimum(state, self.specs, blocked_mask, self.protected_ids)
         no_tags = self._no_tags_for_hit_mask(hit_mask)
@@ -847,6 +851,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             locked_hit_mask,
             can_whittle,
             no_tags,
+            crafted_mask,
         )
 
     def _canonicalize_whittle(
@@ -1045,7 +1050,33 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         junk_subtract_p: float = 0.0,
         junk_subtract_s: float = 0.0,
     ) -> list[tuple[MdpState, float]]:
-        """Exact single-draw transition distribution from `state`."""
+        """Exact single-draw transition distribution; a random add never changes crafted_mask."""
+        crafted = state[10]
+        return [
+            ((*st, crafted), pr)
+            for st, pr in self._single_draw_core(
+                state[:10],
+                next_rarity_int=next_rarity_int,
+                side_con=side_con,
+                floor=floor,
+                use_catalyst=use_catalyst,
+                junk_subtract_p=junk_subtract_p,
+                junk_subtract_s=junk_subtract_s,
+            )
+        ]
+
+    def _single_draw_core(
+        self,
+        state: tuple[Any, ...],
+        *,
+        next_rarity_int: int,
+        side_con: AffixSide | None,
+        floor: int,
+        use_catalyst: bool = False,
+        junk_subtract_p: float = 0.0,
+        junk_subtract_s: float = 0.0,
+    ) -> list[tuple[tuple[Any, ...], float]]:
+        """Exact single-draw transition distribution from a state without its crafted_mask."""
         use_cache = junk_subtract_p == 0.0 and junk_subtract_s == 0.0
         if use_cache:
             ckey = (state, next_rarity_int, side_con, floor, use_catalyst)
@@ -1241,7 +1272,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         if cached is not None:
             return cached
 
-        blank: MdpState = (2, 0, 0, 0, 0, 0, False, 0, False, self.base_no_tags)
+        blank: MdpState = (2, 0, 0, 0, 0, 0, False, 0, False, self.base_no_tags, 0)
         if side_con == AffixSide.PREFIX:
             n_p = min(4, self.max_p)
             sides: list[AffixSide | None] = [AffixSide.PREFIX] * n_p + [AffixSide.SUFFIX] * max(
@@ -1293,7 +1324,28 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         whittling: bool = False,
         only_desecrated: bool = False,
     ) -> tuple[list[tuple[MdpState, float]], float]:
-        """Exact removal distribution `(outcomes, imp_protected_hit_prob)`.
+        """Removal distribution; removing the crafted target frees the Crafted modifier slot.
+
+        A non-target Crafted modifier from an imported item (`_crafted_junk_bit`) is kept on
+        every outcome: conservative, so the solver never plans an Essence/Alloy onto an item
+        that may still carry it.
+        """
+        crafted = state[10]
+        keep = crafted & self._crafted_junk_bit
+        outs, imp_prob = self._remove_one_core(
+            state[:10], side_con=side_con, whittling=whittling, only_desecrated=only_desecrated
+        )
+        return [((*st, (crafted & st[1]) | keep), pr) for st, pr in outs], imp_prob
+
+    def _remove_one_core(
+        self,
+        state: tuple[Any, ...],
+        *,
+        side_con: AffixSide | None,
+        whittling: bool = False,
+        only_desecrated: bool = False,
+    ) -> tuple[list[tuple[tuple[Any, ...], float]], float]:
+        """Exact removal distribution `(outcomes, imp_protected_hit_prob)` without crafted_mask.
 
         `imp_protected_hit_prob` is the probability of destroying an implicit protected
         non-target mod (only nonzero when `imp_prot_p + imp_prot_s > 0`).
@@ -1683,7 +1735,12 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             locked_mask,
             can_w,
             no_tags,
+            crafted,
         ) = state
+
+        if self._adds_crafted(act) and self._crafted_cap_reached(crafted):
+            # "This item already has a crafted modifier": the game refuses the currency.
+            return None
 
         def _get_rem(
             side_c: AffixSide | None, *, whit: bool = False, light: bool = False
@@ -1818,7 +1875,8 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             ns = s_cnt + (0 if is_p else 1)
             ntags = self._no_tags_for_hit_mask(nhit)
             ncw = self._canonicalize_whittle(2, nhit, blocked_mask, np, ns, False, 0, False)
-            nxt_st: MdpState = (2, nhit, blocked_mask, np, ns, 0, False, 0, ncw, ntags)
+            ncr = crafted | bit if self._adds_crafted(act) else crafted
+            nxt_st: MdpState = (2, nhit, blocked_mask, np, ns, 0, False, 0, ncw, ntags, ncr)
             return [(nxt_st, 1.0)], 0.0
 
         if act.kind == OperatorKind.PERFECT_ESSENCE_OR_ALLOY:
@@ -1834,10 +1892,11 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             is_p = act.forced_mod.affix_side == AffixSide.PREFIX
             rule = self.engine.kernel.operator_for(act.lever).rule
             lands_fractured = forced_mod_is_fractured(rule, act.forced_mod.stat_text)
+            craft_bit = bit if rule.adds_crafted else 0
             out_pe: dict[MdpState, float] = {}
             any_added = False
             for sub_st, pr in rem_dist:
-                sr, sh, sb, sp_c, ss_c, sd, sf, sl, scw, snt = sub_st
+                sr, sh, sb, sp_c, ss_c, sd, sf, sl, scw, snt, scr = sub_st
                 can_fit = (sp_c < self.max_p if is_p else ss_c < self.max_s) and (
                     (sh | sb) & bit
                 ) == 0
@@ -1851,7 +1910,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                         sf = True
                         sl |= bit
                     ncw = self._canonicalize_whittle(sr, nh, sb, np, ns, sf, sl, scw)
-                    nxt_st = (sr, nh, sb, np, ns, sd, sf, sl, ncw, nt)
+                    nxt_st = (sr, nh, sb, np, ns, sd, sf, sl, ncw, nt, scr | craft_bit)
                 else:
                     nxt_st = sub_st
                 out_pe[nxt_st] = out_pe.get(nxt_st, 0.0) + pr
@@ -1915,6 +1974,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                         bit,
                         ncw,
                         no_tags,
+                        crafted,
                     )
                     out_fr[st_l] = out_fr.get(st_l, 0.0) + inv_k
             n_non = k_mods - n_hits
@@ -1933,6 +1993,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                     0,
                     ncw_j,
                     no_tags,
+                    crafted,
                 )
                 out_fr[st_j] = out_fr.get(st_j, 0.0) + n_non * inv_k
             return list(out_fr.items()), 0.0
@@ -1956,7 +2017,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             out_b: dict[MdpState, float] = {}
             any_unveil = False
             for sub_st, pr in pre_dist:
-                sr, sh, sb, sp_c, ss_c, _, sf, sl, scw, snt = sub_st
+                sr, sh, sb, sp_c, ss_c, _, sf, sl, scw, snt, scr = sub_st
                 p_any, per_t, p_mp, p_ms = self._bone_unveil_probs(
                     snt,
                     sh | sb,
@@ -1981,7 +2042,9 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                     ns = ss_c + (0 if self.spec_is_prefix[ti] else 1)
                     nt = self._no_tags_for_hit_mask(nh)
                     ncw = self._canonicalize_whittle(sr, nh, sb, np, ns, sf, sl, scw)
-                    st_h: MdpState = (sr, nh, sb, np, ns, _DESEC_TARGET + ti, sf, sl, ncw, nt)
+                    st_h: MdpState = (
+                        sr, nh, sb, np, ns, _DESEC_TARGET + ti, sf, sl, ncw, nt, scr
+                    )
                     out_b[st_h] = out_b.get(st_h, 0.0) + pr * p_ti
                     used_p += p_ti
                 p_miss = max(0.0, 1.0 - used_p)
@@ -1996,13 +2059,17 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                             ncw = self._canonicalize_whittle(
                                 sr, sh, sb, sp_c + 1, ss_c, sf, sl, scw
                             )
-                            st_mp: MdpState = (sr, sh, sb, sp_c + 1, ss_c, 1, sf, sl, ncw, snt)
+                            st_mp: MdpState = (
+                                sr, sh, sb, sp_c + 1, ss_c, 1, sf, sl, ncw, snt, scr
+                            )
                             out_b[st_mp] = out_b.get(st_mp, 0.0) + pr * p_miss * (m_p / m_tot)
                         if m_s > 0.0:
                             ncw = self._canonicalize_whittle(
                                 sr, sh, sb, sp_c, ss_c + 1, sf, sl, scw
                             )
-                            st_ms: MdpState = (sr, sh, sb, sp_c, ss_c + 1, 2, sf, sl, ncw, snt)
+                            st_ms: MdpState = (
+                                sr, sh, sb, sp_c, ss_c + 1, 2, sf, sl, ncw, snt, scr
+                            )
                             out_b[st_ms] = out_b.get(st_ms, 0.0) + pr * p_miss * (m_s / m_tot)
             if not any_unveil or not out_b:
                 return None
@@ -2021,7 +2088,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         if not self.can_restart:
             return _INF, {}
 
-        normal_abs: MdpState = (0, 0, 0, 0, 0, 0, False, 0, False, self.base_no_tags)
+        normal_abs: MdpState = (0, 0, 0, 0, 0, 0, False, 0, False, self.base_no_tags, 0)
         core_normal = self._actions_normal
         core_magic = [
             a
@@ -2062,7 +2129,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                 return _TERM_ID
             # Canonicalize can_whittle=False in fast forward upper bound (no Whittling)
             if st[8]:
-                st = (st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], False, st[9])
+                st = _drop_whittle(st)
             sid = s2id.get(st)
             if sid is not None:
                 return sid
@@ -2222,7 +2289,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
     def solve(self, *, include_normal_anchor: bool = False) -> MdpSolution:
         """Build reachable abstract MDP graph and solve exact Howard Policy Iteration."""
         init_abs = self.abstract_state(self.init_state)
-        normal_abs: MdpState = (0, 0, 0, 0, 0, 0, False, 0, False, self.base_no_tags)
+        normal_abs: MdpState = (0, 0, 0, 0, 0, 0, False, 0, False, self.base_no_tags, 0)
 
         # Exact upper bound (R_ub, V_ub): any action on state s with cost >= min(R_ub, V_ub(s))
         # is strictly dominated (still kept on init_id for craft_next Q* reporting).
@@ -2234,18 +2301,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             a.has_whittling and a.cost_ex < r_ub for a in self._actions_rare_chaos
         )
         if not whittle_possible:
-            init_abs = (
-                init_abs[0],
-                init_abs[1],
-                init_abs[2],
-                init_abs[3],
-                init_abs[4],
-                init_abs[5],
-                init_abs[6],
-                init_abs[7],
-                False,
-                init_abs[9],
-            )
+            init_abs = _drop_whittle(init_abs)
 
         states: list[MdpState | None] = [None]  # index 0 = terminal (hit_mask == full_hit_mask)
         state_to_id: dict[MdpState, int] = {}
@@ -2256,7 +2312,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             if st[1] == self.full_hit_mask:
                 return _TERM_ID
             if not whittle_possible and st[8]:
-                st = (st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], False, st[9])
+                st = _drop_whittle(st)
             sid = state_to_id.get(st)
             if sid is not None:
                 return sid
@@ -2308,7 +2364,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             need_s = bool(missing_mask & self._suffix_target_mask) or self._has_perf_ess
             is_init_node = sid == init_id
             st_key_ub = (
-                (st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], False, st[9])
+                _drop_whittle(st)
                 if st[8]
                 else st
             )

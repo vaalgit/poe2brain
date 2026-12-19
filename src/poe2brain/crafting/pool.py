@@ -16,6 +16,7 @@ from poe2brain.crafting.mechanics import (
     OmenEffect,
     OmenFlags,
     OmenRule,
+    crafted_modifier_limit,
     forced_mod_is_fractured,
     fracture_excludes_desecrated,
     omen_variants,
@@ -466,7 +467,15 @@ class ActionTransitionKernel:
         self._operators_by_kind: dict[OperatorKind, list[OperatorSpec]] = {
             k: [] for k in OperatorKind
         }
+        # Crafted-modifier cap parsed from GGG's synced `Crafted` keyword (None = unparsed).
+        self.crafted_limit: int | None = crafted_modifier_limit(
+            self._catalog.keyword_definition("Crafted")
+        )
         self._build_operator_table()
+
+    def crafted_cap_reached(self, state: CraftingState) -> bool:
+        """Whether `state` already holds as many Crafted modifiers as the game allows."""
+        return self.crafted_limit is not None and state.crafted_count >= self.crafted_limit
 
     def _build_operator_table(self) -> None:
         self._operators_by_id.clear()
@@ -560,6 +569,12 @@ class ActionTransitionKernel:
     def validate_preconditions(self, state: CraftingState, lever: LeverEntry) -> None:
         """Enforce ilvl caps and SQLite `target_classes` base-class guardrails identically."""
         spec = self.operator_for(lever)
+        if spec and spec.rule.adds_crafted and self.crafted_cap_reached(state):
+            raise ValueError(
+                f"{lever.name} adds a Crafted modifier, but this item already has a crafted "
+                f"modifier (an item can only have {self.crafted_limit}). Remove it first "
+                "(e.g. Chaos Orb or Orb of Annulment) before another Essence or Alloy."
+            )
         cap = spec.max_item_level if spec else lever.max_item_level
         if cap is not None and state.ilvl > cap:
             raise ValueError(f"{lever.name} has max item level {cap}, got ilvl={state.ilvl}")
@@ -1516,7 +1531,7 @@ class ActionTransitionKernel:
             forced = self._catalog.lookup_forced_mod_entry(nxt.base, lever)
             if forced is not None and self.can_apply_forced_mod(nxt, forced, ItemRarity.RARE):
                 nxt.rarity = ItemRarity.RARE
-                nxt.mods.append(CraftingMod.from_entry(forced))
+                nxt.mods.append(CraftingMod.from_entry(forced, crafted=spec.rule.adds_crafted))
             return nxt
 
         if spec.kind == OperatorKind.PERFECT_ESSENCE_OR_ALLOY:
@@ -1532,6 +1547,7 @@ class ActionTransitionKernel:
                     CraftingMod.from_entry(
                         forced,
                         fractured=forced_mod_is_fractured(spec.rule, forced.stat_text),
+                        crafted=spec.rule.adds_crafted,
                     )
                 )
             return nxt
@@ -1555,6 +1571,7 @@ class ActionTransitionKernel:
                     fractured=True,
                     is_desecrated=old.is_desecrated,
                     is_abyss_mark=old.is_abyss_mark,
+                    crafted=old.crafted,
                 )
             return nxt
 
@@ -1704,6 +1721,8 @@ class ActionTransitionKernel:
         """Generic precondition check derived from what the operator adds/removes."""
         rule = sp.rule
         if state.rarity not in rule.from_rarities:
+            return False
+        if rule.adds_crafted and self.crafted_cap_reached(state):
             return False
         if rule.guaranteed:
             if not any(

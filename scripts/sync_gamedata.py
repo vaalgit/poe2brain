@@ -57,8 +57,10 @@ from gamedata.ee2_parsers import (  # noqa: E402
     MARKUP_SINGLE_RE as MARKUP_SINGLE_RE,
 )
 from gamedata.ee2_parsers import (  # noqa: E402
+    ORB_FLOORS,
     PATCH_1_0_REMOVED_AUGMENTS,
     PATCH_1_0_REMOVED_LEVERS,
+    align_guaranteed_display_tiers,
     build_augment_rows,
     build_base_item_rows,
     build_crafting_lever_rows,
@@ -69,6 +71,7 @@ from gamedata.ee2_parsers import (  # noqa: E402
     build_patch_1_0_delta_rows,
     build_remnant_recipe_rows,
     build_supplemental_unique_rows,
+    drop_removed_guaranteed_grants,
     extract_ee2_icon_maps,
     load_ee2_live_index,
     load_ee2_localized_aliases,
@@ -422,6 +425,14 @@ def build_database(
                     f"Unveiled PoE2 modifier ({v_row[14]}, {v_row[7]}): {v_row[22]}",
                 )
             )
+        deltas_path = bundled_dir / "patch_1_0_deltas.json"
+        if deltas_path.is_file():
+            mod_tier_rows, dropped_grants = drop_removed_guaranteed_grants(
+                mod_tier_rows,
+                json.loads(deltas_path.read_text(encoding="utf-8")).get("entries") or [],
+            )
+            if dropped_grants:
+                print(f"Dropped {len(dropped_grants)} Essence/Alloy grants removed in 1.0")
         cur.executemany(
             "INSERT OR REPLACE INTO mod_tiers VALUES "
             "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -754,6 +765,41 @@ def _refresh_localizations(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
         cur.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"{table}_count", str(count)))
 
 
+def _apply_crafting_data_fixes(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
+    """Bring a direct-datc64 database in line with the full build's crafting rules.
+
+    The same helpers run in `build_mod_tier_rows`/`build_crafting_lever_rows`: orb floors,
+    Essence/Alloy grants removed by the 1.0 patch notes, and in-game tiers for guaranteed
+    grants that share a normal-pool mod.
+    """
+    for name, (category, _applies_to, floor) in ORB_FLOORS.items():
+        if floor is not None:
+            cur.execute(
+                "UPDATE crafting_levers SET min_mod_level_floor = ? "
+                "WHERE name = ? AND category = ?",
+                (floor, name, category),
+            )
+
+    deltas_path = bundled_dir / "patch_1_0_deltas.json"
+    rows = cur.execute("SELECT * FROM mod_tiers ORDER BY base_group_slug, rowid").fetchall()
+    if deltas_path.is_file():
+        deltas = json.loads(deltas_path.read_text(encoding="utf-8")).get("entries") or []
+        rows, dropped = drop_removed_guaranteed_grants(rows, deltas)
+        cur.executemany("DELETE FROM mod_tiers WHERE row_id = ?", [(rid,) for rid in dropped])
+
+    by_slug: dict[str, list[tuple]] = {}
+    for r in rows:
+        by_slug.setdefault(r[1], []).append(tuple(r))
+    updates: list[tuple[int, str]] = []
+    for slug_rows in by_slug.values():
+        before = [r[10] for r in slug_rows]
+        align_guaranteed_display_tiers(slug_rows, 0)
+        updates.extend(
+            (r[10], r[0]) for r, old in zip(slug_rows, before, strict=True) if r[10] != old
+        )
+    cur.executemany("UPDATE mod_tiers SET display_tier = ? WHERE row_id = ?", updates)
+
+
 def refresh_direct_datc64_bundled_tables(
     bundled_dir: Path,
     out_sqlite: Path,
@@ -833,6 +879,7 @@ def refresh_direct_datc64_bundled_tables(
               )
             """
         )
+        _apply_crafting_data_fixes(cur, bundled_dir)
 
         cur.execute(
             "DELETE FROM knowledge_fts WHERE doc_type IN "

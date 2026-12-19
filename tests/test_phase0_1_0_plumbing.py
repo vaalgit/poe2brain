@@ -449,10 +449,10 @@ def test_fracturing_orb_pool_and_hypergraph_respect_1_0_desecrated_exclusion(
         frac_act = next(a for a in solver._compile_actions() if a.kind == OperatorKind.FRACTURE)
 
         # (rarity=2, hit_mask, blocked, p, s, desec, jp, has_frac, lock, can_w)
-        st_3n_1d = (2, 0b01, 0, 2, 2, 1, 0, False, 0, False)
-        st_4n_1d = (2, 0b01, 0, 3, 2, 1, 0, False, 0, False)
-        st_4n_1d_desec_only_hit = (2, 0b01, 0, 3, 2, 3, 0, False, 0, False)
-        st_4n_1d_two_hits_one_desec = (2, 0b11, 0, 3, 2, 3, 0, False, 0, False)
+        st_3n_1d = (2, 0b01, 0, 2, 2, 1, 0, False, 0, False, 0)
+        st_4n_1d = (2, 0b01, 0, 3, 2, 1, 0, False, 0, False, 0)
+        st_4n_1d_desec_only_hit = (2, 0b01, 0, 3, 2, 3, 0, False, 0, False, 0)
+        st_4n_1d_two_hits_one_desec = (2, 0b11, 0, 3, 2, 3, 0, False, 0, False, 0)
 
         # Unconditional PoE2 1.0.0: 3n+1d rejected; 4n+1d gives 0.25 hit / 0.75 miss;
         # desec-only hit rejected; 2 hits (1 normal + 1 desec) gives 0.25 lock / 0.75 miss

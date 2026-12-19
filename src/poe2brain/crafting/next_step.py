@@ -71,6 +71,9 @@ class CraftNextReport(PricedReport):
     open_suffixes: int
     has_fractured: bool = False
     has_desecrated: bool = False
+    # True when the item already holds its Crafted modifier: Essences and Alloys are refused
+    # until it is removed (GGG `Crafted` keyword: one Crafted modifier per item).
+    has_crafted: bool = False
     existing_mods: list[str] = Field(default_factory=list)
     matched_targets: list[str] = Field(default_factory=list)
     missing_targets: list[str] = Field(default_factory=list)
@@ -392,8 +395,23 @@ def _format_existing_mod(mod: CraftingMod) -> str:
         flags.append("fractured")
     if mod.is_desecrated:
         flags.append("desecrated")
+    if mod.crafted:
+        flags.append("crafted")
     first_line = mod.stat_text.splitlines()[0] if mod.stat_text else mod.mod_id
     return f"{first_line} ({', '.join(flags)})"
+
+
+def _crafted_cap_warning(engine: ModPoolEngine, state: CraftingState) -> str | None:
+    """Explain why Essences/Alloys are missing when the item already has its Crafted mod."""
+    if not engine.kernel.crafted_cap_reached(state):
+        return None
+    crafted = next(m for m in state.mods if m.crafted)
+    label = crafted.stat_text.splitlines()[0] if crafted.stat_text else crafted.mod_id
+    return (
+        f"Item already has a crafted modifier ({label}); an item can only have "
+        f"{engine.kernel.crafted_limit}, so Essences and Alloys are refused until it is "
+        "removed (Chaos Orb / Orb of Annulment)."
+    )
 
 
 def _has_irreversible_fracture_block(
@@ -473,6 +491,8 @@ def _recommend_craft_next_v2(
     warnings: list[str] = []
     if anomalies:
         warnings.extend(anomalies[:3])
+    if crafted_note := _crafted_cap_warning(engine, state):
+        warnings.append(crafted_note)
 
     want_specs = [engine.resolve_target(slug, w, state.ilvl) for w in wants]
     flex_raw_groups: list[tuple[int, str, list[TargetSpec]]] = []
@@ -591,6 +611,7 @@ def _recommend_craft_next_v2(
             open_suffixes=open_s,
             has_fractured=state.has_fractured,
             has_desecrated=state.has_desecrated,
+            has_crafted=state.has_crafted,
             existing_mods=existing_mod_labels,
             matched_targets=matched_labels,
             missing_targets=[],
@@ -751,6 +772,7 @@ def _recommend_craft_next_v2(
             open_suffixes=open_s,
             has_fractured=state.has_fractured,
             has_desecrated=state.has_desecrated,
+            has_crafted=state.has_crafted,
             existing_mods=existing_mod_labels,
             matched_targets=matched_labels,
             missing_targets=missing_labels,
@@ -994,6 +1016,7 @@ def _recommend_craft_next_v2(
         open_suffixes=open_s,
         has_fractured=state.has_fractured,
         has_desecrated=state.has_desecrated,
+        has_crafted=state.has_crafted,
         existing_mods=existing_mod_labels,
         matched_targets=matched_labels,
         missing_targets=missing_labels,
@@ -1094,6 +1117,8 @@ def recommend_craft_next(
     warnings: list[str] = []
     if anomalies:
         warnings.extend(anomalies[:3])
+    if crafted_note := _crafted_cap_warning(engine, state):
+        warnings.append(crafted_note)
 
     warnings.extend(engine.find_essence_tier_shortcuts(state.base, state.ilvl, missing_specs))
     warnings.extend(collect_1_0_crafting_pool_warnings(state.base, specs))
@@ -1116,6 +1141,7 @@ def recommend_craft_next(
             open_suffixes=open_s,
             has_fractured=state.has_fractured,
             has_desecrated=state.has_desecrated,
+            has_crafted=state.has_crafted,
             existing_mods=existing_mod_labels,
             matched_targets=matched_labels,
             missing_targets=[],
@@ -1188,6 +1214,7 @@ def recommend_craft_next(
             open_suffixes=open_s,
             has_fractured=state.has_fractured,
             has_desecrated=state.has_desecrated,
+            has_crafted=state.has_crafted,
             existing_mods=existing_mod_labels,
             matched_targets=matched_labels,
             missing_targets=missing_labels,
@@ -1397,6 +1424,7 @@ def recommend_craft_next(
         open_suffixes=open_s,
         has_fractured=state.has_fractured,
         has_desecrated=state.has_desecrated,
+        has_crafted=state.has_crafted,
         existing_mods=existing_mod_labels,
         matched_targets=matched_labels,
         missing_targets=missing_labels,
