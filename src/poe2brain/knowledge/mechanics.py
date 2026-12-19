@@ -1576,7 +1576,7 @@ def _probe_tiered_orb_floors(ctx: _ProbeContext) -> list[_ProbeCheck]:
     )
     floors = {str(r["name"]): int(r["min_mod_level_floor"]) for r in rows}
     ok = (
-        floors.get("Greater Orb of Transmutation") == 55
+        floors.get("Greater Orb of Transmutation") == 44
         and floors.get("Perfect Orb of Transmutation") == 70
         and floors.get("Greater Exalted Orb") == 35
         and floors.get("Perfect Exalted Orb") == 50
@@ -1590,7 +1590,7 @@ def _probe_tiered_orb_floors(ctx: _ProbeContext) -> list[_ProbeCheck]:
     sample = {k: floors.get(k) for k in checked_keys}
     return [
         (
-            "SQLite crafting_levers: Greater/Perfect floors match 55/70 (Transmute) & 35/50",
+            "SQLite crafting_levers: Greater/Perfect floors match 44/70 (Transmute) & 35/50",
             ok,
             f"Unexpected currency floors: {sample}",
         )

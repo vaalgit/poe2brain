@@ -79,6 +79,7 @@ class CurrencyRule:
     min_mods: int = 0
     excludes_desecrated: bool = False
     adds_fractured: bool = False
+    adds_crafted: bool = False
     unmodeled_outcomes: bool = False
     item_classes: tuple[str, ...] = ()
     item_bases: tuple[str, ...] = ()
@@ -260,6 +261,30 @@ def _currency_constraints(
     return keywords, rarities
 
 
+_CRAFTED_GUARANTEE_RE = re.compile(r"\bguarantee that a specific modifier will be crafted\b")
+_CRAFTED_LIMIT_RE = re.compile(
+    r"\ban item can only have (?P<n>one|a single|\d+) crafted modifiers?\b"
+)
+
+
+def crafted_modifier_limit(crafted_keyword_definition: str | None) -> int | None:
+    """Most Crafted modifiers one item may hold, parsed from GGG's synced `Crafted` keyword.
+
+    The keyword reads "Some methods of item crafting guarantee that a specific Modifier will
+    be crafted onto the item. An item can only have one Crafted Modifier". The first sentence
+    ties `CurrencyRule.adds_crafted` (every guaranteed add) to the Crafted keyword; the second
+    is the cap. Returns None (no cap enforced) when the keyword is missing or reworded, so a
+    patch that changes the rule surfaces as a parse gap instead of a stale constant.
+    """
+    text = _normalize(crafted_keyword_definition or "")
+    if not _CRAFTED_GUARANTEE_RE.search(text):
+        return None
+    m = _CRAFTED_LIMIT_RE.search(text)
+    if m is None:
+        return None
+    return 1 if m["n"] in ("one", "a single") else int(m["n"])
+
+
 @lru_cache(maxsize=1024)
 def parse_currency_text(
     category: str, applies_to: str, description: str, *, db_path: Path | None = None
@@ -275,7 +300,10 @@ def parse_currency_text(
             return None
         n = 1 if m["n"] in (None, "a") else int(m["n"])
         if m["what"]:
-            return CurrencyRule(OperatorKind.REGULAR_ESSENCE, src, dst, adds=n, guaranteed=True)
+            # "adding a guaranteed modifier": a Crafted modifier per GGG's Crafted keyword.
+            return CurrencyRule(
+                OperatorKind.REGULAR_ESSENCE, src, dst, adds=n, guaranteed=True, adds_crafted=True
+            )
         if m["verb"] == "adding":
             return CurrencyRule(OperatorKind.REGAL, src, dst, adds=n)
         kind = OperatorKind.TRANSMUTE if dst == ItemRarity.MAGIC else OperatorKind.ALCHEMY
@@ -310,6 +338,9 @@ def parse_currency_text(
             removes=removes,
             guaranteed=guaranteed,
             adds_fractured="fractured" in (m["traits"] or ""),
+            # GGG's Crafted keyword: "Some methods of item crafting guarantee that a specific
+            # Modifier will be crafted onto the item" -- every guaranteed add is Crafted.
+            adds_crafted=guaranteed or "crafted" in (m["traits"] or ""),
             item_classes=() if m["what"] == "item" else (m["what"].title(),),
             item_bases=bases,
         )
@@ -586,6 +617,7 @@ __all__ = [
     "OmenFlags",
     "OmenRule",
     "OperatorKind",
+    "crafted_modifier_limit",
     "forced_mod_is_fractured",
     "fracture_excludes_desecrated",
     "max_item_quality_cap",

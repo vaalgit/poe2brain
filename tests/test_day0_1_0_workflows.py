@@ -658,9 +658,14 @@ def test_collect_1_0_crafting_pool_warnings_alloys_jewels_and_wand_bleed() -> No
         for w in collect_1_0_crafting_pool_warnings(sword, [phys_spec])
     )
 
-    # 2. Swift Alloy on Belts (L2662) — warns on Flask Charges/s, silent on unrelated Life
+    # 2. Swift Alloy on Belts (L2662) — the removed grant is purged from the live pool by
+    # sync_gamedata (patch-note line); a legacy spec still warns, unrelated Life stays silent.
     belt = eng.resolve_base("Heavy Belt")
-    swift_spec = eng.resolve_target(belt.poe2db_slug, "AlloyFlaskChargesPerSecond1", 82)
+    with pytest.raises(ValueError):
+        eng.resolve_target(belt.poe2db_slug, "AlloyFlaskChargesPerSecond1", 82)
+    swift_spec = _legacy_spec(
+        "AllFlaskChargeGeneration", "Flasks gain 0.75-1 charges per Second"
+    )
     swift_warns = collect_1_0_crafting_pool_warnings(belt, [swift_spec])
     assert any("Swift Alloy" in w and "0.75–1" in w for w in swift_warns)
     life_spec = eng.resolve_target(belt.poe2db_slug, "maximum Life", 82)

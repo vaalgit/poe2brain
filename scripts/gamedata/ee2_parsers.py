@@ -36,12 +36,13 @@ MARKUP_LINK_RE = re.compile(r"\[([^\]|]+)\|([^\]]+)\]")
 MARKUP_SINGLE_RE = re.compile(r"\[([A-Za-z0-9_'\s-]+)\]")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 
+# Greater Transmutation/Augmentation floor is 44 (0.5.0 patch notes; poe2db currency pages).
 ORB_FLOORS: dict[str, tuple[str, str, int | None]] = {
     "Orb of Transmutation": ("orb", "normal->magic", 1),
-    "Greater Orb of Transmutation": ("orb", "normal->magic", 55),
+    "Greater Orb of Transmutation": ("orb", "normal->magic", 44),
     "Perfect Orb of Transmutation": ("orb", "normal->magic", 70),
     "Orb of Augmentation": ("orb", "magic->magic", 1),
-    "Greater Orb of Augmentation": ("orb", "magic->magic", 55),
+    "Greater Orb of Augmentation": ("orb", "magic->magic", 44),
     "Perfect Orb of Augmentation": ("orb", "magic->magic", 70),
     "Regal Orb": ("orb", "magic->rare", 1),
     "Greater Regal Orb": ("orb", "magic->rare", 35),
@@ -1609,6 +1610,7 @@ def build_mod_tier_rows(
     for slug, cdata in modsview["classes"].items():
         has_measured = bool(cdata.get("has_measured_normal_weights"))
         pools = cdata.get("pools") or {}
+        slug_start = len(mod_tier_rows)
 
         for pool_name, rows in pools.items():
             if pool_name in ("socketable", "bonded"):
@@ -1748,7 +1750,84 @@ def build_mod_tier_rows(
                         )
                     )
 
+        align_guaranteed_display_tiers(mod_tier_rows, slug_start)
+
     return mod_tier_rows, essence_forced_by_currency, alloy_forced_by_currency
+
+
+_GUARANTEED_POOLS = ("essence", "perfect_essence", "liquid")
+_ROW_POOL, _ROW_MOD_ID, _ROW_DISPLAY_TIER = 2, 3, 10
+
+
+def align_guaranteed_display_tiers(rows: list[tuple], start: int) -> None:
+    """Give Essence/Alloy/Liquid grants the in-game tier of the same normal-pool mod.
+
+    Guaranteed pools are laddered per currency, so their raw `display_tier` is a rank inside
+    the essence pool (Greater Essence of the Body's `IncreasedLife8` came out T1 on Belts, but
+    the item shows T3). A grant that shares its `mod_id` with this class's normal pool takes
+    that tier; grants with no normal-pool twin keep their pool rank.
+    """
+    normal_tier = {
+        r[_ROW_MOD_ID]: r[_ROW_DISPLAY_TIER]
+        for r in rows[start:]
+        if r[_ROW_POOL] == "normal"
+    }
+    for i in range(start, len(rows)):
+        r = rows[i]
+        tier = normal_tier.get(r[_ROW_MOD_ID])
+        if r[_ROW_POOL] in _GUARANTEED_POOLS and tier is not None and tier != r[_ROW_DISPLAY_TIER]:
+            rows[i] = (*r[:_ROW_DISPLAY_TIER], tier, *r[_ROW_DISPLAY_TIER + 1 :])
+
+
+_REMOVED_GRANT_RE = re.compile(
+    r"^(?:the )?(?P<currency>.+?) no longer grants (?P<stat>.+?) "
+    r"when used on an? (?P<item_class>[a-z ]+?)\.?$",
+    re.IGNORECASE,
+)
+
+
+def _norm_grant_text(text: str) -> str:
+    return " ".join(re.sub(r"[()]", "", text).lower().split())
+
+
+def drop_removed_guaranteed_grants(
+    rows: list[tuple], deltas: Sequence[dict[str, Any]]
+) -> tuple[list[tuple], list[str]]:
+    """Drop Essence/Alloy grants that GGG's 1.0 patch notes say were removed for a class.
+
+    Reads lines such as "The Swift Alloy no longer grants Flasks Gain 0.75-1 Charges per
+    Second when used on a Belt." from `patch_1_0_deltas.json` and removes the matching
+    guaranteed-pool `mod_tiers` rows a pre-1.0 upstream snapshot still carries.
+    """
+    removed: list[tuple[str, str, str]] = []
+    for delta in deltas:
+        for line in (delta.get("summary") or "", *(delta.get("details") or ())):
+            m = _REMOVED_GRANT_RE.match(line.strip())
+            if m is None:
+                continue
+            currency = m["currency"].strip()
+            if currency.lower() in ("it", "this"):
+                currency = str(delta.get("name") or "")
+            removed.append(
+                (currency.lower(), _norm_grant_text(m["stat"]), m["item_class"].strip().lower())
+            )
+    if not removed:
+        return rows, []
+
+    kept: list[tuple] = []
+    dropped: list[str] = []
+    for r in rows:
+        cname = (r[15] or "").lower()
+        if r[_ROW_POOL] in _GUARANTEED_POOLS and cname and any(
+            cname == cur
+            and str(r[1]).lower().startswith(cls)
+            and _norm_grant_text(str(r[22])) == stat
+            for cur, stat, cls in removed
+        ):
+            dropped.append(str(r[0]))
+            continue
+        kept.append(r)
+    return kept, dropped
 
 
 @dataclass(frozen=True)

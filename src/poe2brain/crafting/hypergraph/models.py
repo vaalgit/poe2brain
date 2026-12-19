@@ -37,11 +37,12 @@ if TYPE_CHECKING:
 
 # Compressed Hypergraph SSP state tuple:
 # (rarity_int, hit_mask, blocked_mask, p_cnt, s_cnt, desec_flag,
-#  jackpot_idx, has_fractured, locked_hit_mask, whittle_minimum)
+#  jackpot_idx, has_fractured, locked_hit_mask, whittle_minimum, crafted_count)
 # where rarity_int in {0: NORMAL, 1: MAGIC, 2: RARE},
 # desec_flag in {0: none, 1: desec_junk_p, 2: desec_junk_s, 3 + i: desecrated atom i},
-# jackpot_idx in {-1: none, 0..J-1: highest-value active jackpot mod on item}.
-HyperState = tuple[int, int, int, int, int, int, int, bool, int, Whittle]
+# jackpot_idx in {-1: none, 0..J-1: highest-value active jackpot mod on item},
+# crafted_count = Crafted modifiers on the item (capped by `crafted_modifier_limit()`).
+HyperState = tuple[int, int, int, int, int, int, int, bool, int, Whittle, int]
 
 _TERM_ID = 0
 _RESTART_ACTION = -1

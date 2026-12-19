@@ -616,7 +616,10 @@ class _TransitionsMixin:
         junk_subtract_p: float = 0.0,
         junk_subtract_s: float = 0.0,
     ) -> list[tuple[HyperState, float]]:
-        _, hit_mask, blocked_mask, p_cnt, s_cnt, desec, jp_idx, has_frac, locked_mask, can_w = state
+        (
+            _, hit_mask, blocked_mask, p_cnt, s_cnt, desec, jp_idx, has_frac, locked_mask, can_w,
+            crafted,
+        ) = state
         core = self._single_draw_core(
             hit_mask,
             blocked_mask,
@@ -634,7 +637,7 @@ class _TransitionsMixin:
             junk_subtract_s=junk_subtract_s,
         )
         return [
-            ((r, hm, bm, np, ns, desec, njp, hf, nl, ncw), pr)
+            ((r, hm, bm, np, ns, desec, njp, hf, nl, ncw, crafted), pr)
             for (r, hm, bm, np, ns, njp, hf, nl, ncw, pr) in core
         ]
 
@@ -643,7 +646,7 @@ class _TransitionsMixin:
         if cached is not None:
             return cached
 
-        blank: HyperState = (2, 0, 0, 0, 0, 0, -1, False, 0, False)
+        blank: HyperState = (2, 0, 0, 0, 0, 0, -1, False, 0, False, 0)
         if side_con == AffixSide.PREFIX:
             n_p = min(4, self.max_p)
             sides: list[AffixSide | None] = [AffixSide.PREFIX] * n_p + [AffixSide.SUFFIX] * max(
@@ -697,6 +700,26 @@ class _TransitionsMixin:
         has_whittling: bool,
         has_light: bool,
     ) -> tuple[list[tuple[HyperState, float]], float, float]:
+        """Removal distribution; the Crafted-modifier count is kept on every outcome.
+
+        Flex symmetry classes permute hit bits, so which target holds the Crafted modifier is
+        not tracked here. Keeping the count is conservative: an Essence/Alloy is never planned
+        onto an item that may still hold its Crafted modifier.
+        """
+        crafted = state[10]
+        outs, pen, col = self._removal_core(
+            state[:10], side_con=side_con, has_whittling=has_whittling, has_light=has_light
+        )
+        return [((*st, crafted), pr) for st, pr in outs], pen, col
+
+    def _removal_core(
+        self,
+        state: tuple[Any, ...],
+        *,
+        side_con: AffixSide | None,
+        has_whittling: bool,
+        has_light: bool,
+    ) -> tuple[list[tuple[tuple[Any, ...], float]], float, float]:
         """Exact removal distribution `(outcomes, extra_penalty_ex, collateral_brick_prob)`."""
         (
             rarity_int,
@@ -1096,8 +1119,18 @@ class _TransitionsMixin:
             has_frac,
             locked_mask,
             can_w,
+            crafted,
         ) = state
         kind = act.kind
+        if crafted and kind in (
+            OperatorKind.REGULAR_ESSENCE, OperatorKind.PERFECT_ESSENCE_OR_ALLOY
+        ):
+            spec = self.engine.kernel.operator_for(act.lever)
+            limit = self.engine.kernel.crafted_limit
+            if spec is not None and spec.rule.adds_crafted and limit is not None:
+                if crafted >= limit:
+                    # "This item already has a crafted modifier": the game refuses it.
+                    return None
 
         if kind == OperatorKind.TRANSMUTE:
             if rarity_int != 0:
@@ -1147,7 +1180,12 @@ class _TransitionsMixin:
             np = p_cnt + (1 if is_p else 0)
             ns = s_cnt + (0 if is_p else 1)
             ncw = self._canonicalize_whittle(2, nhit, nblk, np, ns, has_frac, nlock, can_w)
-            return [((2, nhit, nblk, np, ns, desec, jp_idx, has_frac, nlock, ncw), 1.0)], 0.0, 0.0
+            ncr = crafted + self._crafted_added(act)
+            return (
+                [((2, nhit, nblk, np, ns, desec, jp_idx, has_frac, nlock, ncw, ncr), 1.0)],
+                0.0,
+                0.0,
+            )
 
         if kind == OperatorKind.EXALT:
             if rarity_int != 2:
@@ -1275,7 +1313,8 @@ class _TransitionsMixin:
                 ncw = self._canonicalize_whittle(
                     2, nhit, nblk, np, ns, new_has_frac, nlock, st_rem[9]
                 )
-                st2 = (2, nhit, nblk, np, ns, nd, st_rem[6], new_has_frac, nlock, ncw)
+                ncr = st_rem[10] + self._crafted_added(act)
+                st2 = (2, nhit, nblk, np, ns, nd, st_rem[6], new_has_frac, nlock, ncw, ncr)
                 acc_p[st2] = acc_p.get(st2, 0.0) + p_rem
                 total_valid += p_rem
             if total_valid <= 0.0:
@@ -1300,7 +1339,7 @@ class _TransitionsMixin:
                 ncw = self._canonicalize_whittle(
                     2, nhit_f, nblk_f, p_cnt, s_cnt, True, nlock_f, can_w
                 )
-                st2 = (2, nhit_f, nblk_f, p_cnt, s_cnt, nd, jp_idx, True, nlock_f, ncw)
+                st2 = (2, nhit_f, nblk_f, p_cnt, s_cnt, nd, jp_idx, True, nlock_f, ncw, crafted)
                 out_f[st2] = out_f.get(st2, 0.0) + per_hit_prob
             miss_cnt = fracturable_mods - eligible.bit_count()
             miss_prob = miss_cnt / fracturable_mods
@@ -1319,6 +1358,7 @@ class _TransitionsMixin:
                     True,
                     locked_mask,
                     ncw,
+                    crafted,
                 )
                 out_f[st_m] = out_f.get(st_m, 0.0) + miss_prob
             return list(out_f.items()), 0.0, miss_prob
@@ -1354,7 +1394,7 @@ class _TransitionsMixin:
                         hit_mask | (1 << ti), blocked_mask, locked_mask, _DESEC_TARGET + ti
                     )
                     ncw = self._canonicalize_whittle(2, nhit, nblk, np, ns, has_frac, nlock, can_w)
-                    st2 = (2, nhit, nblk, np, ns, nd, jp_idx, has_frac, nlock, ncw)
+                    st2 = (2, nhit, nblk, np, ns, nd, jp_idx, has_frac, nlock, ncw, crafted)
                 else:
                     nd = 1 if is_p else 2
                     ncw = self._canonicalize_whittle(
@@ -1371,6 +1411,7 @@ class _TransitionsMixin:
                         has_frac,
                         locked_mask,
                         ncw,
+                        crafted,
                     )
                 out_d[st2] = out_d.get(st2, 0.0) + pt
 
@@ -1385,7 +1426,9 @@ class _TransitionsMixin:
                 ncw = self._canonicalize_whittle(
                     2, hit_mask, blocked_mask, np, ns, has_frac, locked_mask, can_w
                 )
-                st2 = (2, hit_mask, blocked_mask, np, ns, nd, njp, has_frac, locked_mask, ncw)
+                st2 = (
+                    2, hit_mask, blocked_mask, np, ns, nd, njp, has_frac, locked_mask, ncw, crafted
+                )
                 out_d[st2] = out_d.get(st2, 0.0) + pj
 
             if p_miss_p > 0.0 and open_p:
@@ -1403,6 +1446,7 @@ class _TransitionsMixin:
                     has_frac,
                     locked_mask,
                     ncw,
+                    crafted,
                 )
                 out_d[st2] = out_d.get(st2, 0.0) + p_miss_p
             if p_miss_s > 0.0 and open_s:
@@ -1420,11 +1464,16 @@ class _TransitionsMixin:
                     has_frac,
                     locked_mask,
                     ncw,
+                    crafted,
                 )
                 out_d[st2] = out_d.get(st2, 0.0) + p_miss_s
             return (list(out_d.items()), 0.0, 0.0) if out_d else None
 
         return None
+
+    def _crafted_added(self, act: MdpAction) -> int:
+        spec = self.engine.kernel.operator_for(act.lever)
+        return int(spec is not None and spec.rule.adds_crafted)
 
     def _is_dead_on_zero_hits(self, st: HyperState) -> bool:
         """True if `st` has 0 hits, no jackpot, and can_restart is True with an impossible goal."""

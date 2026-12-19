@@ -695,6 +695,7 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
             state.has_fractured,
             locked_hit_mask,
             can_whittle,
+            state.crafted_count,
         )
 
 
@@ -766,7 +767,7 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
             queue.append(sid)
             return sid
 
-        normal_abs: HyperState = (0, 0, 0, 0, 0, 0, -1, False, 0, False)
+        normal_abs: HyperState = (0, 0, 0, 0, 0, 0, -1, False, 0, False, 0)
 
         normal_id: int | None = None
         if can_restart or include_normal_anchor or init_abs[0] == 0:
@@ -801,6 +802,7 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
                 return cached
             st_rem = rem_states[rid]
             desec_r = st_rem[5]
+            crafted_r = st_rem[10]
             core = self._single_draw_core(
                 st_rem[1],
                 st_rem[2],
@@ -825,7 +827,9 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
                     if use_lut and is_goal_lut[hm]:
                         acc_c[0] = acc_c.get(0, 0.0) + pr
                         continue
-                    nid = _intern_or_brick((r, hm, bm, np, ns, desec_r, njp, hf, nl, ncw))
+                    nid = _intern_or_brick(
+                        (r, hm, bm, np, ns, desec_r, njp, hf, nl, ncw, crafted_r)
+                    )
                     if nid < 0:
                         overflow = True
                         break
@@ -863,12 +867,13 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
             if not core:
                 return
             desec_c = st_cur[5]
+            crafted_c = st_cur[10]
             acc_ids: dict[int, float] = {}
             for r, hm, bm, np, ns, njp, hf, nl, ncw, pr in core:
                 if use_lut and is_goal_lut[hm]:
                     acc_ids[0] = acc_ids.get(0, 0.0) + pr
                     continue
-                nid = _intern_or_brick((r, hm, bm, np, ns, desec_c, njp, hf, nl, ncw))
+                nid = _intern_or_brick((r, hm, bm, np, ns, desec_c, njp, hf, nl, ncw, crafted_c))
                 if nid < 0:
                     return
                 acc_ids[nid] = acc_ids.get(nid, 0.0) + pr
@@ -932,6 +937,7 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
                 has_frac,
                 locked_mask,
                 can_w,
+                crafted,
             ) = st
             is_init_node = sid == init_id
 
@@ -953,6 +959,7 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
                         has_frac,
                         locked_mask,
                         can_w,
+                        crafted,
                     )
                     cont_id = _intern(cont_st)
                     if cont_id >= 0:
