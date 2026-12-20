@@ -8,6 +8,7 @@ import json
 import re
 from collections import deque
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -282,7 +283,9 @@ def load_passive_tree_graph(
 def _build_passives(
     service: BuildService, slot: str, tree_path: Path | str | None
 ) -> tuple[PassiveTree, set[int], dict[str, Any]]:
-    summary = service.bridge.call("get_build_summary", {"slot": slot, "includeItemRaw": False})
+    summary = service.bridge.call(
+        "get_build_summary", {"slot": slot, "includeItemRaw": False, "includeLockedNodes": True}
+    )
     tree = summary["tree"]
     graph = load_passive_tree_graph(tree_path, version=tree.get("treeVersion"))
     if graph is None:
@@ -293,6 +296,10 @@ def _build_passives(
     for ws in (1, 2, 3):
         if ws != active:
             allocated.difference_update(map(int, tree.get(f"weaponSet{ws}NodeIds", ())))
+    # Keep the cached graph shared across builds immutable.
+    if locked := tree.get("lockedNodeIds"):
+        graph = replace(graph, passive_ids=graph.passive_ids.difference(locked))
+        allocated.difference_update(locked)
     return graph, allocated, summary
 
 
@@ -462,6 +469,44 @@ class WeaponSetTreeReport(Poe2Model):
     ws3_skills: list[str] = Field(default_factory=list)
     shared_skills: list[str] = Field(default_factory=list)
     recommendations: list[WeaponSetSplitRecommendation] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class SingleWeaponDualSetSkillMetrics(Poe2Model):
+    weapon_set: Literal[1, 2]
+    skill_group: int
+    skill_name: str | None = None
+    effective_dps_before: float = 0.0
+    effective_dps_after: float = 0.0
+    effective_dps_pct: float | None = None
+    ignite_dps_before: float = 0.0
+    ignite_dps_after: float = 0.0
+    ignite_dps_pct: float | None = None
+    combined_dps_before: float = 0.0
+    combined_dps_after: float = 0.0
+    combined_dps_pct: float | None = None
+    cooldown_before: float | None = None
+    cooldown_after: float | None = None
+    cooldown_delta: float | None = None
+    aoe_mod_before: float | None = None
+    aoe_mod_after: float | None = None
+    total_ehp_after: float = 0.0
+    attributes_met_after: bool = True
+    spirit_unreserved_after: int = 0
+
+
+class SingleWeaponDualSetComparison(Poe2Model):
+    patch: str = POE2_PATCH
+    slot: str = "main"
+    locked_weapon_item_id: int | None = None
+    ws1_points_allocated: int = 0
+    ws2_points_allocated: int = 0
+    max_weapon_set_points: int = MAX_WEAPON_SET_POINTS
+    within_point_budget: bool = True
+    swap_attributes_safe: bool = True
+    set1_metrics: SingleWeaponDualSetSkillMetrics
+    set2_metrics: SingleWeaponDualSetSkillMetrics | None = None
+    dual_set_xml: str = ""
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1245,10 +1290,26 @@ def analyze_weapon_set_tree(
         except (OSError, RuntimeError, ValueError):
             pass
 
+    def _counted_ws_nodes(ws_map: Mapping[int, WeaponSetNodeInfo]) -> int:
+        if tree_graph is None:
+            return len(ws_map)
+        count = 0
+        for nid in ws_map:
+            info = tree_graph.nodes.get(nid)
+            if info is not None and (
+                info.is_free_allocate
+                or info.is_class_start
+                or info.is_ascendancy_start
+                or info.ascendancy_name is not None
+            ):
+                continue
+            count += 1
+        return count
+
     max_ws_points = _resolve_max_weapon_set_points(service, slot, summary, tree_graph)
-    ws1_points_used = max(ws1_reported, len(ws1_map))
-    ws2_points_used = max(ws2_reported, len(ws2_map))
-    ws3_points_used = max(ws3_reported, len(ws3_map))
+    ws1_points_used = max(ws1_reported, _counted_ws_nodes(ws1_map))
+    ws2_points_used = max(ws2_reported, _counted_ws_nodes(ws2_map))
+    ws3_points_used = max(ws3_reported, _counted_ws_nodes(ws3_map))
 
     ws1_skills = [b.skill_name for b in skill_bindings if b.weapon_set == "Set 1"]
     ws2_skills = [b.skill_name for b in skill_bindings if b.weapon_set == "Set 2"]
@@ -1448,6 +1509,583 @@ def analyze_weapon_set_tree(
         shared_skills=shared_skills,
         recommendations=recommendations,
         warnings=warnings,
+    )
+
+
+_WEAPON_SLOT_TO_SET: dict[str, int] = {
+    "Weapon 1": 1,
+    "Weapon 2": 1,
+    "Weapon 1 Swap": 2,
+    "Weapon 2 Swap": 2,
+    "Weapon 1 Set 3": 3,
+    "Weapon 2 Set 3": 3,
+}
+
+
+def _skill_group_locked_weapon_set(skill_el: Any) -> int | None:
+    """Return the weapon set forced by PoB2 `SkillsTab.lua` for item/default-attack groups."""
+    src = (skill_el.get("source") or "").strip()
+    slot_nm = (skill_el.get("slot") or "").strip()
+    if not slot_nm or not (src == "Default Attack" or src.startswith("Item:")):
+        return None
+    return _WEAPON_SLOT_TO_SET.get(slot_nm)
+
+
+def build_single_weapon_dual_set_xml(
+    xml: str,
+    *,
+    ws1_node_ids: Sequence[int],
+    ws2_node_ids: Sequence[int],
+    shared_remove_node_ids: Sequence[int] = (),
+    ws1_skill_group: int | None = 1,
+    ws2_skill_group: int | None = None,
+    active_weapon_set: Literal[1, 2] = 1,
+) -> tuple[str, int | None]:
+    """Lock `Weapon 1` onto `Weapon 1 Swap` and split `<WeaponSet1>` / `<WeaponSet2>` nodes."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml)
+    ws1_clean = list(dict.fromkeys(int(n) for n in ws1_node_ids))
+    ws2_clean = list(dict.fromkeys(int(n) for n in ws2_node_ids))
+    overlap = sorted(set(ws1_clean) & set(ws2_clean))
+    if overlap:
+        raise ValueError(
+            f"Passives cannot be assigned to both Weapon Set I and II ({overlap}); "
+            "keep nodes needed in both sets on the shared passive tree."
+        )
+    if (
+        ws1_skill_group is not None
+        and ws2_skill_group is not None
+        and int(ws1_skill_group) == int(ws2_skill_group)
+    ):
+        raise ValueError(
+            f"ws1_skill_group and ws2_skill_group must refer to distinct socket groups "
+            f"(both were {int(ws1_skill_group)})."
+        )
+    remove_set = {int(n) for n in shared_remove_node_ids} | set(ws1_clean) | set(ws2_clean)
+
+    # 1. Split passive tree `<Spec>` into shared `nodes` + `<WeaponSet1>` / `<WeaponSet2>`
+    tree_el = root.find("Tree")
+    if tree_el is not None:
+        active_spec_idx = int(tree_el.get("activeSpec") or 1)
+        specs = tree_el.findall("Spec")
+        spec_el = (
+            specs[active_spec_idx - 1]
+            if 1 <= active_spec_idx <= len(specs)
+            else (specs[0] if specs else None)
+        )
+        if spec_el is not None:
+            old_set_only: set[int] = set()
+            for ws_tag in ("WeaponSet1", "WeaponSet2"):
+                for ws_child in spec_el.findall(ws_tag):
+                    for tok in (ws_child.get("nodes") or "").split(","):
+                        if tok.strip().isdigit():
+                            old_set_only.add(int(tok))
+            raw_nodes = [
+                int(tok)
+                for tok in (spec_el.get("nodes") or "").split(",")
+                if tok.strip().isdigit()
+            ]
+            eff_remove = remove_set | old_set_only
+            shared_kept = [n for n in raw_nodes if n not in eff_remove]
+            full_nodes = list(dict.fromkeys([*shared_kept, *ws1_clean, *ws2_clean]))
+            spec_el.set("nodes", ",".join(str(n) for n in full_nodes))
+            for tag_nm in ("URL", "WeaponSet1", "WeaponSet2"):
+                for old_child in list(spec_el.findall(tag_nm)):
+                    spec_el.remove(old_child)
+            if ws1_clean:
+                ET.SubElement(
+                    spec_el,
+                    "WeaponSet1",
+                    {"nodes": ",".join(str(n) for n in ws1_clean)},
+                )
+            if ws2_clean:
+                ET.SubElement(
+                    spec_el,
+                    "WeaponSet2",
+                    {"nodes": ",".join(str(n) for n in ws2_clean)},
+                )
+            for ws3_child in list(spec_el.findall("WeaponSet3")):
+                kept_ws3 = [
+                    int(tok)
+                    for tok in (ws3_child.get("nodes") or "").split(",")
+                    if tok.strip().isdigit() and int(tok) not in remove_set
+                ]
+                if kept_ws3:
+                    ws3_child.set("nodes", ",".join(str(n) for n in kept_ws3))
+                else:
+                    spec_el.remove(ws3_child)
+
+    # 2. Mirror `Weapon 1` and `Weapon 2` (including empty offhand) onto Swap slots on `<ItemSet>`
+    locked_w1_id: int | None = None
+    items_el = root.find("Items")
+    if items_el is not None:
+        active_set_id = str(items_el.get("activeItemSet") or "1")
+        item_sets = items_el.findall("ItemSet")
+        iset = next(
+            (s for s in item_sets if str(s.get("id") or "") == active_set_id),
+            item_sets[0] if item_sets else None,
+        )
+        if iset is not None:
+            iset.set("useSecondWeaponSet", "true" if active_weapon_set == 2 else "false")
+            iset.set("weaponSet", str(active_weapon_set))
+            slots_by_name = {str(sl.get("name") or ""): sl for sl in iset.findall("Slot")}
+            w1_sl = slots_by_name.get("Weapon 1")
+            if w1_sl is not None and (w1_sl.get("itemId") or "0") != "0":
+                locked_w1_id = int(w1_sl.get("itemId") or 0)
+                swap1 = slots_by_name.get("Weapon 1 Swap")
+                if swap1 is None:
+                    ET.SubElement(
+                        iset,
+                        "Slot",
+                        {"name": "Weapon 1 Swap", "itemId": str(locked_w1_id)},
+                    )
+                else:
+                    swap1.set("itemId", str(locked_w1_id))
+            else:
+                swap1 = slots_by_name.get("Weapon 1 Swap")
+                if swap1 is not None:
+                    swap1.set("itemId", "0")
+            w2_sl = slots_by_name.get("Weapon 2")
+            swap2 = slots_by_name.get("Weapon 2 Swap")
+            if w2_sl is not None and (w2_sl.get("itemId") or "0") != "0":
+                w2_id = str(w2_sl.get("itemId"))
+                if swap2 is None:
+                    ET.SubElement(iset, "Slot", {"name": "Weapon 2 Swap", "itemId": w2_id})
+                else:
+                    swap2.set("itemId", w2_id)
+            elif swap2 is not None:
+                swap2.set("itemId", "0")
+    if locked_w1_id is None:
+        raise ValueError(
+            "Single-weapon dual Weapon Set comparison requires an equipped Weapon 1 item."
+        )
+
+    # 3. Bind skill groups exclusively to Set 1 / Set 2 and select active mainSocketGroup
+    skills_el = root.find("Skills")
+    sk_nodes: list[Any] = []
+    if skills_el is not None:
+        active_sk_id = str(skills_el.get("activeSkillSet") or "1")
+        skill_sets = skills_el.findall("SkillSet")
+        sk_container = next(
+            (s for s in skill_sets if str(s.get("id") or "") == active_sk_id),
+            skill_sets[0] if skill_sets else skills_el,
+        )
+        sk_nodes = sk_container.findall("Skill")
+    if ws1_skill_group is not None:
+        ws1_idx = int(ws1_skill_group)
+        if not (1 <= ws1_idx <= len(sk_nodes)):
+            raise ValueError(
+                f"ws1_skill_group={ws1_idx} is out of range for active skill set "
+                f"(valid: 1..{len(sk_nodes)})."
+            )
+        g1 = sk_nodes[ws1_idx - 1]
+        locked1 = _skill_group_locked_weapon_set(g1)
+        if locked1 is not None and locked1 != 1:
+            raise ValueError(
+                f"ws1_skill_group={ws1_idx} is granted by {g1.get('slot')!r} "
+                f"(locked to Weapon Set {locked1}) and cannot be bound to Weapon Set 1."
+            )
+        g1.set("set1", "true")
+        g1.set("set2", "false")
+        g1.set("set3", "false")
+    if ws2_skill_group is not None:
+        ws2_idx = int(ws2_skill_group)
+        if not (1 <= ws2_idx <= len(sk_nodes)):
+            raise ValueError(
+                f"ws2_skill_group={ws2_idx} is out of range for active skill set "
+                f"(valid: 1..{len(sk_nodes)})."
+            )
+        g2 = sk_nodes[ws2_idx - 1]
+        locked2 = _skill_group_locked_weapon_set(g2)
+        if locked2 is not None and locked2 != 2:
+            raise ValueError(
+                f"ws2_skill_group={ws2_idx} is granted by {g2.get('slot')!r} "
+                f"(locked to Weapon Set {locked2}) and cannot be bound to Weapon Set 2; "
+                "select the corresponding Swap-slot skill group instead."
+            )
+        g2.set("set1", "false")
+        g2.set("set2", "true")
+        g2.set("set3", "false")
+
+    build_el = root.find("Build")
+    if build_el is not None:
+        active_grp = (
+            ws2_skill_group
+            if (active_weapon_set == 2 and ws2_skill_group is not None)
+            else ws1_skill_group
+        )
+        if active_grp is not None:
+            build_el.set("mainSocketGroup", str(active_grp))
+
+    rendered = ET.tostring(root, encoding="unicode")
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n{rendered}', locked_w1_id
+
+
+def _pct_change(before: float, after: float) -> float | None:
+    if abs(before) <= 1e-9:
+        return None
+    return round(((after - before) / before) * 100.0, 2)
+
+
+def compare_single_weapon_dual_set(
+    service: BuildService,
+    *,
+    slot: str = "main",
+    ws1_node_ids: Sequence[int],
+    ws2_node_ids: Sequence[int],
+    shared_remove_node_ids: Sequence[int] = (),
+    ws1_skill_group: int | None = None,
+    ws2_skill_group: int | None = None,
+    tree_path: Path | str | None = None,
+) -> SingleWeaponDualSetComparison:
+    """Quantify DPS/Ignite/Cooldown/AoE gains from locking 1 weapon across Weapon Set I & II."""
+    active_slot = slot
+    try:
+        active_slot = str(service.list_slots().get("activeSlot") or slot)
+    except Exception:
+        active_slot = slot
+
+    scratch_entered = False
+    try:
+        exported = service.bridge.call("export_build_xml", {"slot": slot})
+        base_xml = str(exported["xml"])
+        base_summary = service.bridge.call(
+            "get_build_summary",
+            {
+                "slot": slot,
+                "includeItemRaw": False,
+                "includeWeaponSwap": True,
+                "fields": [
+                    "PassivePointsToWeaponSetPoints",
+                    "IgniteDPS",
+                    "CombinedDPS",
+                    "Cooldown",
+                    "AreaOfEffectMod",
+                ],
+            },
+        )
+        base_stats = _to_build_stats(
+            base_summary.get("stats") or {},
+            character=base_summary.get("character"),
+            skills=base_summary.get("skills"),
+            tree=base_summary.get("tree"),
+        )
+        tree_ver = str((base_summary.get("tree") or {}).get("treeVersion") or "").strip() or None
+        tree_graph = load_passive_tree_graph(tree_path, version=tree_ver)
+
+        ws1_clean = list(dict.fromkeys(int(n) for n in ws1_node_ids))
+        ws2_clean = list(dict.fromkeys(int(n) for n in ws2_node_ids))
+        rem_clean = list(dict.fromkeys(int(n) for n in shared_remove_node_ids))
+        if tree_graph is not None:
+            unknown_parts: list[str] = []
+            unknown_ws1 = [n for n in ws1_clean if n not in tree_graph.nodes]
+            unknown_ws2 = [n for n in ws2_clean if n not in tree_graph.nodes]
+            unknown_rem = [n for n in rem_clean if n not in tree_graph.nodes]
+            if unknown_ws1:
+                unknown_parts.append(f"ws1={unknown_ws1}")
+            if unknown_ws2:
+                unknown_parts.append(f"ws2={unknown_ws2}")
+            if unknown_rem:
+                unknown_parts.append(f"remove={unknown_rem}")
+            if unknown_parts:
+                raise ValueError(
+                    f"Unknown passive node ID(s) for tree {tree_graph.tree_version}: "
+                    + ", ".join(unknown_parts)
+                )
+
+        eff_ws1_grp = (
+            int(ws1_skill_group)
+            if ws1_skill_group is not None
+            else int(base_stats.calculated_skill_group or 1)
+        )
+        eff_ws2_grp = int(ws2_skill_group) if ws2_skill_group is not None else None
+        if eff_ws2_grp is not None and eff_ws1_grp == eff_ws2_grp:
+            raise ValueError(
+                f"ws1_skill_group and ws2_skill_group must refer to distinct socket groups "
+                f"(both resolved to {eff_ws1_grp})."
+            )
+
+        def _measure_xml_on_scratch(
+            work_slot: str,
+            xml_payload: str,
+            skill_grp: int,
+        ) -> tuple[dict[str, Any], dict[str, Any], Any]:
+            service.bridge.call(
+                "load_build_xml",
+                {"slot": work_slot, "xml": xml_payload, "skillGroup": skill_grp},
+            )
+            summ = service.bridge.call(
+                "get_build_summary",
+                {
+                    "slot": work_slot,
+                    "includeItemRaw": False,
+                    "fields": [
+                        "PassivePointsToWeaponSetPoints",
+                        "IgniteDPS",
+                        "CombinedDPS",
+                        "Cooldown",
+                        "AreaOfEffectMod",
+                    ],
+                },
+            )
+            raw_s = dict(summ.get("stats") or {})
+            parsed_s = _to_build_stats(
+                raw_s,
+                character=summ.get("character"),
+                skills=summ.get("skills"),
+                tree=summ.get("tree"),
+            )
+            return summ, raw_s, parsed_s
+
+        def _verify_loaded_ws_allocations(loaded_summ: Mapping[str, Any]) -> None:
+            loaded_tree = loaded_summ.get("tree")
+            if not isinstance(loaded_tree, Mapping) or (
+                "weaponSet1NodeIds" not in loaded_tree
+                and "weaponSet2NodeIds" not in loaded_tree
+            ):
+                return
+            raw_ws1 = loaded_tree.get("weaponSet1NodeIds")
+            raw_ws2 = loaded_tree.get("weaponSet2NodeIds")
+            loaded_ws1 = {int(n) for n in raw_ws1} if isinstance(raw_ws1, list) else set()
+            loaded_ws2 = {int(n) for n in raw_ws2} if isinstance(raw_ws2, list) else set()
+            missing_parts: list[str] = []
+            missing_ws1 = [n for n in ws1_clean if n not in loaded_ws1]
+            missing_ws2 = [n for n in ws2_clean if n not in loaded_ws2]
+            if missing_ws1:
+                missing_parts.append(f"ws1={missing_ws1}")
+            if missing_ws2:
+                missing_parts.append(f"ws2={missing_ws2}")
+            if missing_parts:
+                raise ValueError(
+                    "Loaded PoB2 candidate dropped or failed to allocate requested Weapon Set "
+                    f"passive node(s): {', '.join(missing_parts)}."
+                )
+
+        def _verify_calculated_weapon_set(
+            raw_stats: Mapping[str, Any],
+            expected_ws: Literal[1, 2],
+            skill_grp: int,
+        ) -> None:
+            calc_ws = raw_stats.get("CalculatedWeaponSet")
+            if calc_ws is not None and int(calc_ws) != expected_ws:
+                raise ValueError(
+                    f"PoB2 evaluated skill group {skill_grp} on Weapon Set {int(calc_ws)} "
+                    f"instead of expected Weapon Set {expected_ws}."
+                )
+
+        xml_ws1, locked_w1_id = build_single_weapon_dual_set_xml(
+            base_xml,
+            ws1_node_ids=ws1_clean,
+            ws2_node_ids=ws2_clean,
+            shared_remove_node_ids=rem_clean,
+            ws1_skill_group=eff_ws1_grp,
+            ws2_skill_group=eff_ws2_grp,
+            active_weapon_set=1,
+        )
+
+        ws1_cap = MAX_WEAPON_SET_POINTS
+        ws2_cap: int | None = None
+        with service._scratch_slot(slot, prefix="dual_ws", restore_slot=active_slot) as work_slot:
+            scratch_entered = True
+            _b1_summ, b1_raw, b1_st = _measure_xml_on_scratch(work_slot, base_xml, eff_ws1_grp)
+            a1_summ, a1_raw, a1_st = _measure_xml_on_scratch(work_slot, xml_ws1, eff_ws1_grp)
+            _verify_loaded_ws_allocations(a1_summ)
+            _verify_calculated_weapon_set(a1_raw, 1, eff_ws1_grp)
+            ws1_cap = _resolve_max_weapon_set_points(service, work_slot, a1_summ, tree_graph)
+
+            set1_metrics = SingleWeaponDualSetSkillMetrics(
+                weapon_set=1,
+                skill_group=eff_ws1_grp,
+                skill_name=a1_st.main_skill or b1_st.main_skill,
+                effective_dps_before=round(b1_st.effective_dps, 2),
+                effective_dps_after=round(a1_st.effective_dps, 2),
+                effective_dps_pct=_pct_change(b1_st.effective_dps, a1_st.effective_dps),
+                ignite_dps_before=round(float(b1_raw.get("IgniteDPS") or 0.0), 2),
+                ignite_dps_after=round(float(a1_raw.get("IgniteDPS") or 0.0), 2),
+                ignite_dps_pct=_pct_change(
+                    float(b1_raw.get("IgniteDPS") or 0.0),
+                    float(a1_raw.get("IgniteDPS") or 0.0),
+                ),
+                combined_dps_before=round(
+                    float(b1_raw.get("CombinedDPS") or b1_st.combined_dps), 2
+                ),
+                combined_dps_after=round(
+                    float(a1_raw.get("CombinedDPS") or a1_st.combined_dps), 2
+                ),
+                combined_dps_pct=_pct_change(
+                    float(b1_raw.get("CombinedDPS") or b1_st.combined_dps),
+                    float(a1_raw.get("CombinedDPS") or a1_st.combined_dps),
+                ),
+                cooldown_before=(
+                    round(float(b1_raw["Cooldown"]), 3)
+                    if b1_raw.get("Cooldown") is not None
+                    else None
+                ),
+                cooldown_after=(
+                    round(float(a1_raw["Cooldown"]), 3)
+                    if a1_raw.get("Cooldown") is not None
+                    else None
+                ),
+                aoe_mod_before=(
+                    round(float(b1_raw["AreaOfEffectMod"]), 3)
+                    if b1_raw.get("AreaOfEffectMod") is not None
+                    else None
+                ),
+                aoe_mod_after=(
+                    round(float(a1_raw["AreaOfEffectMod"]), 3)
+                    if a1_raw.get("AreaOfEffectMod") is not None
+                    else None
+                ),
+                total_ehp_after=round(a1_st.total_ehp, 2),
+                attributes_met_after=bool(a1_st.attributes_met),
+                spirit_unreserved_after=int(a1_st.spirit_unreserved),
+            )
+            if set1_metrics.cooldown_before is not None and set1_metrics.cooldown_after is not None:
+                set1_metrics.cooldown_delta = round(
+                    set1_metrics.cooldown_after - set1_metrics.cooldown_before, 3
+                )
+
+            set2_metrics: SingleWeaponDualSetSkillMetrics | None = None
+            if eff_ws2_grp is not None:
+                xml_ws2, _ = build_single_weapon_dual_set_xml(
+                    base_xml,
+                    ws1_node_ids=ws1_clean,
+                    ws2_node_ids=ws2_clean,
+                    shared_remove_node_ids=rem_clean,
+                    ws1_skill_group=eff_ws1_grp,
+                    ws2_skill_group=eff_ws2_grp,
+                    active_weapon_set=2,
+                )
+                _b2_summ, b2_raw, b2_st = _measure_xml_on_scratch(work_slot, base_xml, eff_ws2_grp)
+                a2_summ, a2_raw, a2_st = _measure_xml_on_scratch(work_slot, xml_ws2, eff_ws2_grp)
+                _verify_loaded_ws_allocations(a2_summ)
+                _verify_calculated_weapon_set(a2_raw, 2, eff_ws2_grp)
+                ws2_cap = _resolve_max_weapon_set_points(service, work_slot, a2_summ, tree_graph)
+                cd_b2 = (
+                    round(float(b2_raw["Cooldown"]), 3)
+                    if b2_raw.get("Cooldown") is not None
+                    else None
+                )
+                cd_a2 = (
+                    round(float(a2_raw["Cooldown"]), 3)
+                    if a2_raw.get("Cooldown") is not None
+                    else None
+                )
+                set2_metrics = SingleWeaponDualSetSkillMetrics(
+                    weapon_set=2,
+                    skill_group=eff_ws2_grp,
+                    skill_name=a2_st.main_skill or b2_st.main_skill,
+                    effective_dps_before=round(b2_st.effective_dps, 2),
+                    effective_dps_after=round(a2_st.effective_dps, 2),
+                    effective_dps_pct=_pct_change(b2_st.effective_dps, a2_st.effective_dps),
+                    ignite_dps_before=round(float(b2_raw.get("IgniteDPS") or 0.0), 2),
+                    ignite_dps_after=round(float(a2_raw.get("IgniteDPS") or 0.0), 2),
+                    ignite_dps_pct=_pct_change(
+                        float(b2_raw.get("IgniteDPS") or 0.0),
+                        float(a2_raw.get("IgniteDPS") or 0.0),
+                    ),
+                    combined_dps_before=round(
+                        float(b2_raw.get("CombinedDPS") or b2_st.combined_dps), 2
+                    ),
+                    combined_dps_after=round(
+                        float(a2_raw.get("CombinedDPS") or a2_st.combined_dps), 2
+                    ),
+                    combined_dps_pct=_pct_change(
+                        float(b2_raw.get("CombinedDPS") or b2_st.combined_dps),
+                        float(a2_raw.get("CombinedDPS") or a2_st.combined_dps),
+                    ),
+                    cooldown_before=cd_b2,
+                    cooldown_after=cd_a2,
+                    cooldown_delta=(
+                        round(cd_a2 - cd_b2, 3)
+                        if (cd_b2 is not None and cd_a2 is not None)
+                        else None
+                    ),
+                    aoe_mod_before=(
+                        round(float(b2_raw["AreaOfEffectMod"]), 3)
+                        if b2_raw.get("AreaOfEffectMod") is not None
+                        else None
+                    ),
+                    aoe_mod_after=(
+                        round(float(a2_raw["AreaOfEffectMod"]), 3)
+                        if a2_raw.get("AreaOfEffectMod") is not None
+                        else None
+                    ),
+                    total_ehp_after=round(a2_st.total_ehp, 2),
+                    attributes_met_after=bool(a2_st.attributes_met),
+                    spirit_unreserved_after=int(a2_st.spirit_unreserved),
+                )
+    finally:
+        if not scratch_entered and active_slot != slot:
+            try:
+                service.bridge.call("switch_slot", {"slot": active_slot, "createIfMissing": False})
+            except Exception:
+                pass
+
+    def _count_paid(nids: Sequence[int]) -> int:
+        dedup = list(dict.fromkeys(int(n) for n in nids))
+        if tree_graph is None:
+            return len(dedup)
+        cnt = 0
+        for nid in dedup:
+            info = tree_graph.nodes.get(nid)
+            if info is not None and (
+                info.is_free_allocate
+                or info.is_class_start
+                or info.is_ascendancy_start
+                or info.ascendancy_name is not None
+            ):
+                continue
+            cnt += 1
+        return cnt
+
+    ws1_pts = _count_paid(ws1_clean)
+    ws2_pts = _count_paid(ws2_clean)
+    eff_ws2_cap = ws2_cap if ws2_cap is not None else ws1_cap
+    max_ws_points = min(ws1_cap, eff_ws2_cap)
+    within_budget = ws1_pts <= ws1_cap and ws2_pts <= eff_ws2_cap
+    attrs_failed = (not set1_metrics.attributes_met_after) or (
+        set2_metrics is not None and not set2_metrics.attributes_met_after
+    )
+    attrs_safe = bool(
+        set2_metrics is not None
+        and set1_metrics.attributes_met_after
+        and set2_metrics.attributes_met_after
+    )
+
+    warnings_out: list[str] = []
+    if locked_w1_id is None:
+        warnings_out.append("No equipped Weapon 1 item found to mirror onto Weapon 1 Swap.")
+    if not within_budget:
+        warnings_out.append(
+            f"Weapon Set passive allocation (WS1={ws1_pts}, WS2={ws2_pts}) exceeds "
+            f"capacity ({max_ws_points} points)."
+        )
+    if attrs_failed:
+        warnings_out.append(
+            "Attribute shortfall detected on one of the split Weapon Sets — keep mandatory "
+            "attribute travel nodes on the shared trunk."
+        )
+    elif set2_metrics is None:
+        warnings_out.append(
+            "Weapon Set II skill group was not evaluated — swap_attributes_safe remains "
+            "unverified (False); pass ws2_skill_group to check Set II requirements."
+        )
+
+    return SingleWeaponDualSetComparison(
+        patch=POE2_PATCH,
+        slot=slot,
+        locked_weapon_item_id=locked_w1_id,
+        ws1_points_allocated=ws1_pts,
+        ws2_points_allocated=ws2_pts,
+        max_weapon_set_points=max_ws_points,
+        within_point_budget=within_budget,
+        swap_attributes_safe=attrs_safe,
+        set1_metrics=set1_metrics,
+        set2_metrics=set2_metrics,
+        dual_set_xml=xml_ws1,
+        warnings=warnings_out,
     )
 
 
@@ -1795,6 +2433,45 @@ def solve_steiner_tree(
     )
 
 
+def _parse_dual_set_targets(
+    targets: Sequence[str | int] | str,
+) -> tuple[list[int], list[int], list[int], int | None, int | None]:
+    raw_items = [targets] if isinstance(targets, str) else [str(t) for t in targets]
+    ws1: list[int] = []
+    ws2: list[int] = []
+    rem: list[int] = []
+    sg1: int | None = None
+    sg2: int | None = None
+    for item in raw_items:
+        for clause in str(item).split(";"):
+            part = clause.strip()
+            if not part:
+                continue
+            if ":" not in part:
+                raise ValueError(
+                    f"Invalid weapon-set target spec {part!r}; expected prefixed clauses "
+                    "like 'ws1:8092,59028', 'ws2:57039,11037', 'sg1:1', 'sg2:2'."
+                )
+            prefix, val = (x.strip() for x in part.split(":", 1))
+            pkey = prefix.lower().replace("_", "").replace("-", "")
+            if pkey in ("ws1", "set1"):
+                ws1.extend(int(x.strip()) for x in val.split(",") if x.strip())
+            elif pkey in ("ws2", "set2"):
+                ws2.extend(int(x.strip()) for x in val.split(",") if x.strip())
+            elif pkey in ("remove", "sharedremove"):
+                rem.extend(int(x.strip()) for x in val.split(",") if x.strip())
+            elif pkey in ("sg1", "ws1skillgroup", "set1group"):
+                sg1 = int(val)
+            elif pkey in ("sg2", "ws2skillgroup", "set2group"):
+                sg2 = int(val)
+            else:
+                raise ValueError(
+                    f"Unknown weapon-set target prefix {prefix!r}; expected ws1, ws2, "
+                    "remove, sg1, or sg2."
+                )
+    return ws1, ws2, rem, sg1, sg2
+
+
 def run_tree_tool(
     service: BuildService,
     mode: TreeToolMode = "rank-wheels",
@@ -1806,7 +2483,13 @@ def run_tree_tool(
     max_evals: int = 25,
     targets: Sequence[str | int] | str | None = None,
     tree_path: Path | str | None = None,
-) -> PassiveWheelReport | PassivePruneReport | WeaponSetTreeReport | SteinerTreeReport:
+) -> (
+    PassiveWheelReport
+    | PassivePruneReport
+    | WeaponSetTreeReport
+    | SingleWeaponDualSetComparison
+    | SteinerTreeReport
+):
     """Unified entrypoint for CLI (`poe2 pob tree`) and MCP (`poe2_pob_tree`)."""
     norm_mode = mode.strip().lower().replace("_", "-")
     if norm_mode == "rank-wheels":
@@ -1828,6 +2511,18 @@ def run_tree_tool(
             tree_path=tree_path,
         )
     if norm_mode == "weapon-set":
+        if targets:
+            ws1, ws2, rem, sg1, sg2 = _parse_dual_set_targets(targets)
+            return compare_single_weapon_dual_set(
+                service,
+                slot=slot,
+                ws1_node_ids=ws1,
+                ws2_node_ids=ws2,
+                shared_remove_node_ids=rem,
+                ws1_skill_group=sg1,
+                ws2_skill_group=sg2,
+                tree_path=tree_path,
+            )
         return analyze_weapon_set_tree(
             service,
             slot=slot,
@@ -1854,6 +2549,8 @@ __all__ = [
     "PassiveTreeGraph",
     "PassiveWheelCandidate",
     "PassiveWheelReport",
+    "SingleWeaponDualSetComparison",
+    "SingleWeaponDualSetSkillMetrics",
     "SkillRole",
     "SteinerNodeStep",
     "SteinerTreeReport",
@@ -1862,8 +2559,10 @@ __all__ = [
     "WeaponSetSplitRecommendation",
     "WeaponSetTreeReport",
     "analyze_weapon_set_tree",
+    "build_single_weapon_dual_set_xml",
     "classify_skill_role",
     "classify_skill_roles",
+    "compare_single_weapon_dual_set",
     "load_passive_tree_graph",
     "path_to_node",
     "prune_passive_nodes",

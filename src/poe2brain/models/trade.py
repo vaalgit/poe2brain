@@ -49,6 +49,21 @@ class ListingRanking(Poe2Model):
     best_value: bool | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
+class CraftVsBuyVerdict(Poe2Model):
+    finished_floor_ex: float | None
+    best_semi_base_ex: float | None = None
+    craft_material_ex: float | None = None
+    success_prob: float | None = None
+    expected_total_ex: float | None = None
+    savings_ex: float | None = None
+    savings_ratio: float | None = None
+    verdict: Literal["CRAFT", "BUY_FINISHED"] | None = None
+    listing_id: str | None = None
+    trade_url: str | None = None
+    lever: str | None = None
+    omens: list[str] = Field(default_factory=list)
+
+
 class TradeListing(ListingRanking):
     listing_id: str
     item_name: str | None = None
@@ -67,6 +82,22 @@ class TradeListing(ListingRanking):
     indexed_at: str | None = None
     pob_item_text: str | None = None
     mod_lines: list[str] = Field(default_factory=list)
+    rarity: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    quality: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    rune_sockets: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    gem_level: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    gem_sockets: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    physical_dps: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    elemental_dps: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    total_dps: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    attacks_per_second: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    critical_hit_chance: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    armour: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    evasion: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    energy_shield: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    ward: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    block_chance: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    spirit: int | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def _infer_sale_type(self) -> TradeListing:

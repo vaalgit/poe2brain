@@ -249,26 +249,26 @@ def test_wiki_gem_unlocks_scaling_and_deduplication() -> None:
     assert pierce["tier_variants"] == ["Pierce I", "Pierce II", "Pierce III"]
 
 
-def test_wiki_quests_29_rows_and_filters() -> None:
+def test_wiki_quests_28_rows_and_filters() -> None:
     all_q = _invoke_json("wiki", "quests")
-    assert all_q["total_catalog_quests"] == 29
-    assert all_q["count"] == 29
+    assert all_q["total_catalog_quests"] == 28
+    assert all_q["count"] == 28
     assert all_q["total_spirit_bonus"] == 100
     assert all_q["total_weapon_set_skill_points"] == 24
-    assert all_q["choice_quests_count"] == 8
+    assert all_q["choice_quests_count"] == 7
     assert len(all_q["fixed_resist_bonuses"]) == 3
 
     spirit_q = _invoke_json("wiki", "quests", "--kind", "spirit")
     assert spirit_q["count"] == 3
     sources = {q["source"].lower() for q in spirit_q["quests"]}
-    assert {"king in the mists", "ignagduk", "lythara"} <= sources
+    assert {"king in the mists", "ignagduk", "source of the blight"} <= sources
 
     act3_q = _invoke_json("wiki", "quests", "--act", "3")
     assert act3_q["count"] >= 4
     assert all(q["act"] == 3 for q in act3_q["quests"])
 
     choice_q = _invoke_json("wiki", "quests", "--kind", "choice")
-    assert choice_q["count"] == 8
+    assert choice_q["count"] == 7
 
 
 def test_wiki_milestones_stages() -> None:
@@ -320,3 +320,38 @@ def test_mcp_search_knowledge_routes_new_categories() -> None:
 
     m_res = poe2_search_knowledge("pinnacle", category="milestones")
     assert m_res["checkpoints"][0]["stage"] == "pinnacle"
+
+
+def test_act_5_6_quests_follow_campaign_and_localized_fts() -> None:
+    with sqlite3.connect(get_gamedata_db_path()) as db:
+        for act, count in ((5, 4), (6, 2)):
+            entries = _invoke_json("wiki", "quests", "--act", str(act))["quests"]
+            assert len(entries) == count
+            assert all(q["act_label"] == f"Act {act}" for q in entries)
+            assert {(q["area"], q["area_level"], q["stat_text"]) for q in entries} == {
+                (area, level, quest["stat_text"])
+                for area, level, raw in db.execute(
+                    "SELECT name, area_level, quests_json FROM campaign_areas WHERE act=?", (act,)
+                )
+                for quest in json.loads(raw)
+            }
+        for table in ("knowledge_fts", "knowledge_cjk_fts"):
+            assert (
+                db.execute(
+                    f"SELECT count(*) FROM {table} WHERE doc_type='quest_reward' "
+                    "AND doc_id NOT IN (SELECT quest_key FROM quest_rewards)"
+                ).fetchone()[0]
+                == 0
+            )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM knowledge_cjk_fts WHERE zh_names LIKE '%菌潮地穴%' "
+                "AND doc_type='quest_reward'"
+            ).fetchone()[0]
+            == 1
+        )
+    for lang, area in (("zh-CN", "菌潮地穴"), ("zh-TW", "凋落陵墓")):
+        spirit = _invoke_json("wiki", "quests", "--act", "5", "--kind", "spirit", "--lang", lang)
+        assert spirit["quests"][0]["area"] == area
+        assert spirit["quests"][0]["stat_text"] == "+40 最大精魂"
+        assert spirit["total_spirit_bonus"] == 100

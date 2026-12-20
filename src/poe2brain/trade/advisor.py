@@ -298,6 +298,7 @@ class TradeAdvisor:
         max_required_str: int | None = None,
         max_required_dex: int | None = None,
         max_required_int: int | None = None,
+        sort: str | None = None,
     ) -> PriceCheckResult:
         """
         Search official PoE2 trade for equipment/gem upgrades matching natural-language
@@ -320,6 +321,7 @@ class TradeAdvisor:
             max_required_str=max_required_str,
             max_required_dex=max_required_dex,
             max_required_int=max_required_int,
+            sort=sort,
         )
         return self._execute_trade2_query(
             payload, league=league, securable_only=securable_only, limit=limit
@@ -370,6 +372,7 @@ class TradeAdvisor:
         max_required_str: int | None = None,
         max_required_dex: int | None = None,
         max_required_int: int | None = None,
+        sort: str | None = None,
     ) -> dict[str, Any]:
         """Build the trade2 payload used by `find_trade_candidates` and full-market scans."""
         status = "securable" if securable_only else "available"
@@ -426,6 +429,10 @@ class TradeAdvisor:
             price["max"] = min(price.get("max", max_price_exalted), max_price_exalted)
             if "sort" not in payload or isinstance(stat_filters_or_weights, SlotStatWeights):
                 payload["sort"] = budget_sort(query, bundle=self._bundle)
+        if sort is not None:
+            from poe2brain.trade.upgrade_queries import upgrade_sort
+
+            payload["sort"] = upgrade_sort(query, sort)
         return payload
 
     def _format_triage_label(self, item: ParsedItem, stack_size: int) -> str:

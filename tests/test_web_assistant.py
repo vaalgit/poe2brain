@@ -183,7 +183,7 @@ def test_anthropic_profile_and_tool_use(engine, monkeypatch):
     info = engine.handle_request("GET", ROUTE, {}).json()
     names = {t["name"] for t in info["tools"]}
     assert info["profile"] == "core" and names <= CORE_MCP_TOOL_NAMES
-    assert "poe2_pob_load" not in names
+    assert {"poe2_pob_load", "poe2_module"}.isdisjoint(names)
     requests = mock_provider(
         monkeypatch,
         httpx.Response(

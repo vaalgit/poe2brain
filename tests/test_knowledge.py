@@ -33,7 +33,7 @@ def test_gamedata_db_readonly_and_health(service: KnowledgeService) -> None:
     assert health.is_healthy is True
     assert health.patch == POE2_PATCH
     assert health.patch != "unknown"
-    assert health.client_version == "1.0.0.2"
+    assert health.client_version == "1.0.0.5"
     for table in GAMEDATA_TABLES:
         assert health.table_counts[table] > 0
 
@@ -171,6 +171,10 @@ def test_anti_hallucination_mechanics_explanations(service: KnowledgeService) ->
     assert lever_hits
     assert lever_hits[0].metadata["is_active_drop_in_patch"] is False
     assert "REMOVED" in lever_hits[0].summary
+
+    vertebrae = service.search("Preserved Vertebrae", category="crafting_lever")[0]
+    assert vertebrae.metadata["is_active_drop_in_patch"] is False
+    assert "[REMOVED/LEGACY]" in vertebrae.summary
 
     ci = service.explain_mechanic("CI")
     assert any(f.slug == "keystone_chaos_inoculation" for f in ci.facts)

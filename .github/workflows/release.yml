@@ -30,10 +30,11 @@ jobs:
           enable-cache: true
           python-version: "3.12"
 
-      - name: Verify tag matches __version__, pyproject.toml, and plugin manifests
+      - name: Verify legal files, source headers, and release version alignment
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          uv run --no-project python scripts/check_legal.py --strict
           uv run --no-project python - <<'PY'
           import json, os, pathlib, re, tomllib
           tag = os.environ["RELEASE_TAG"].removeprefix("v")
@@ -56,12 +57,8 @@ jobs:
       - name: Build wheel and sdist
         run: uv build
 
-      - name: Smoke-test isolated wheel installation and bundled SQLite DB
-        run: |
-          WHEEL="$(ls dist/poe2brain-*.whl)"
-          OUT="$(POE2BRAIN_NO_UPDATE_CHECK=1 uv run --isolated --no-project --with "${WHEEL}" poe2 version --json)"
-          echo "${OUT}"
-          python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["gamedata_db_ready"] is True' "${OUT}"
+      - name: Smoke-test isolated wheel version and offline doctor outside the checkout
+        run: uv run --no-project python scripts/check_distribution.py
 
       - name: Package stripped PoB2 engine bundle (<= 50 MiB + SHA-256)
         run: |
@@ -101,7 +98,7 @@ jobs:
           else
             gh release create "${RELEASE_TAG}" dist/* release-assets/* \
               --title "poe2brain ${RELEASE_TAG}" \
-              --generate-notes
+              --notes-from-tag
           fi
 
           if [ -n "${GITCODE_TOKEN}" ]; then

@@ -16,15 +16,6 @@ return function(ctx, core)
 	local hasItemBaseName = core.hasItemBaseName
 	local resolveProxyBase10 = core.resolveProxyBase10
 
-	-- CalcSetup only looks up exact off-hand classes. Preserve exported
-	-- wildcard attacks as ordinary groups, including their set and supports.
-	local wildcardAttacks = {}
-	for _, offHands in pairs(ctx.data.characterMeleeSkills) do
-		for _, gem in ipairs(offHands.Any or {}) do
-			if gem then wildcardAttacks[gem.grantedEffectId] = true end
-		end
-	end
-
 	-- The GGG build importer and exporter share this map. Flasks occupy positions 0 and 1.
 	local function registerCharmExports()
 		for n = 4, 6 do
@@ -81,9 +72,6 @@ return function(ctx, core)
 			local origLoadSkill = skillsTabCls.LoadSkill
 			if type(origLoadSkill) == "function" then
 				function skillsTabCls:LoadSkill(node, skillSetId)
-					if node.attrib.source == "Default Attack" and wildcardAttacks[node[1].attrib.skillId] then
-						node.attrib.source = nil
-					end
 					-- XML may omit quality. CalcTools expects a number even at 0%.
 					for _, child in ipairs(node) do
 						if child.elem == "Gem" then

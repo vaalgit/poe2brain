@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 
 from poe2brain.cli import app
 from poe2brain.config import POB2_PINNED_COMMIT, GameRealm, get_pob2_paths, set_game_realm
-from poe2brain.mcp_server import _MCP_TOOL_REGISTRY, get_mcp_server
+from poe2brain.mcp.common import full_registry, get_mcp_server
 from poe2brain.pob.bootstrap import (
     _candidate_github_urls,
     is_pob2_commit_current,
@@ -37,8 +37,8 @@ from poe2brain.setup_tools import (
 
 
 def test_core_mcp_profile_tool_subset_is_valid() -> None:
-    registered_names = {fn.__name__ for fn in _MCP_TOOL_REGISTRY}
-    assert CORE_MCP_TOOL_NAMES.issubset(registered_names)
+    registered_names = {fn.__name__ for fn in full_registry()}
+    assert CORE_MCP_TOOL_NAMES - {"poe2_module"} <= registered_names
 
     full_server = get_mcp_server("full")
     core_server = get_mcp_server("core")
@@ -46,7 +46,7 @@ def test_core_mcp_profile_tool_subset_is_valid() -> None:
     core_tools = set(core_server._tool_manager._tools.keys())
     assert len(full_tools) >= 44
     assert core_tools == CORE_MCP_TOOL_NAMES
-    assert {"poe2_filter_restyle", "poe2_filter_generate", "poe2_plan_upgrades"} <= core_tools
+    assert {"poe2_pob_audit", "poe2_search_knowledge", "poe2_module"} <= core_tools
 
 
 def test_candidate_github_urls_ordering(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -124,7 +124,7 @@ def test_setup_mcp_clients_and_uninstall_roundtrip(tmp_path: Path) -> None:
     )
     codex_full = codex_cfg.read_text(encoding="utf-8")
     assert codex_full.count("[mcp_servers.poe2brain]") == 1
-    assert "--profile" not in codex_full
+    assert '"--profile", "full"' in codex_full
 
     un = run_uninstall(remove_cache=False, remove_mcp=True, repo_dir=fake_repo, home=fake_home)
     assert un["ok"] is True
@@ -138,7 +138,7 @@ def test_setup_mcp_clients_and_uninstall_roundtrip(tmp_path: Path) -> None:
 def test_build_entry_and_doctor_smoke(tmp_path: Path) -> None:
     entry = build_mcp_server_entry(repo_dir=tmp_path, profile="full", uv_path="uv")
     assert entry["args"][0] == "--directory"
-    assert entry["args"][-1] == "poe2brain-mcp"
+    assert entry["args"][-3:] == ["poe2brain-mcp", "--profile", "full"]
 
     from poe2brain.config import POE2_PATCH
 
@@ -152,6 +152,7 @@ def test_build_entry_and_doctor_smoke(tmp_path: Path) -> None:
 def test_update_check_feature_snooze_and_patch_outdated_alert(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    monkeypatch.setattr("poe2brain.setup.updater.__version__", "0.8.0")
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("POE2BRAIN_NO_UPDATE_CHECK", raising=False)
     monkeypatch.delenv("NO_UPDATE_NOTIFIER", raising=False)
@@ -900,9 +901,14 @@ def test_version_stamped_skill_and_plugin_auto_sync(
         '{"name": "poe2brain", "version": "new"}\n', encoding="utf-8"
     )
 
-    # Fake home with ONLY ~/.agents/skills/poe2brain and ~/.gemini/config/plugins/poe2brain
-    # already installed (~/.claude/skills/poe2brain is NOT installed and must NOT be created!)
     fake_home = tmp_path / "home"
+    extra_skills = [
+        fake_home / host / "skills" / "poe2brain" / "SKILL.md"
+        for host in (".codex", ".config/opencode", ".cursor")
+    ]
+    for skill in extra_skills:
+        skill.parent.mkdir(parents=True)
+        skill.write_text("# Old Skill")
     agents_skill = fake_home / ".agents" / "skills" / "poe2brain" / "SKILL.md"
     agents_skill.parent.mkdir(parents=True)
     agents_skill.write_text("# Old Skill\n", encoding="utf-8")
@@ -920,15 +926,26 @@ def test_version_stamped_skill_and_plugin_auto_sync(
         == []
     )
 
+    # A failed reference copy must not prevent other hosts from syncing or suppress retry.
+    blocked_refs = extra_skills[0].parent / "references"
+    blocked_refs.write_text("temporarily not a directory")
     synced = maybe_sync_installed_setup_on_version_change(
         repo_dir=src_root, home=fake_home, allow_in_tests=True
     )
+    assert not (tmp_path / "cache" / "update_check.json").exists()
+    blocked_refs.unlink()
+    retried = maybe_sync_installed_setup_on_version_change(
+        repo_dir=src_root, home=fake_home, allow_in_tests=True
+    )
+    assert retried == [str(blocked_refs / "pob2.md")]
+    assert (blocked_refs / "pob2.md").read_text() == "# Fresh Ref\n"
+    assert all(skill.read_text() == "# Fresh Skill vNEW\n" for skill in extra_skills)
     assert str(agents_skill) in synced
     assert str(gemini_plugin) in synced
     assert agents_skill.read_text(encoding="utf-8") == "# Fresh Skill vNEW\n"
-    assert (
-        agents_skill.parent / "references" / "pob2.md"
-    ).read_text(encoding="utf-8") == "# Fresh Ref\n"
+    assert (agents_skill.parent / "references" / "pob2.md").read_text(
+        encoding="utf-8"
+    ) == "# Fresh Ref\n"
     assert '"version": "new"' in gemini_plugin.read_text(encoding="utf-8")
     # Uninstalled target must NOT be created
     assert not (fake_home / ".claude" / "skills" / "poe2brain" / "SKILL.md").exists()
@@ -1013,6 +1030,7 @@ def test_mcp_and_cli_auto_update_notices_and_hooks(
     # Verify build_mcp_server_entry remains offline-safe (no @latest)
     entry = build_mcp_server_entry(repo_dir=tmp_path, uv_path="uv")
     assert all("@latest" not in arg for arg in entry["args"])
+    assert entry["args"][-2:] == ["--profile", "core"]
 
 
 def test_setup_mcp_clients_and_uninstall_via_submodules(tmp_path: Path) -> None:
@@ -1040,9 +1058,7 @@ def test_setup_mcp_clients_and_uninstall_via_submodules(tmp_path: Path) -> None:
     assert detected["cursor"]["detected"] is True
     assert detected["cursor"]["configured"] is True
 
-    removed = uninstall.run_uninstall(
-        remove_cache=False, remove_mcp=True, repo_dir=repo, home=home
-    )
+    removed = uninstall.run_uninstall(remove_cache=False, remove_mcp=True, repo_dir=repo, home=home)
     assert removed["ok"] is True
     assert len(removed["removed_mcp_configs"]) == 1
     assert mcp_clients.detect_installed_clients(home=home)["cursor"]["configured"] is False
@@ -1103,6 +1119,8 @@ def test_setup_updater_helpers_and_facade_monkeypatch_propagation(
 
     real_client = httpx.Client
     seen_urls: list[str] = []
+    major, minor, patch = updater.parse_version_tuple(updater.__version__)
+    latest_version = f"{major}.{minor}.{patch + 1}"
 
     def _mock_client(*args: Any, **kwargs: Any) -> httpx.Client:
         from poe2brain.config import POE2_PATCH
@@ -1113,7 +1131,7 @@ def test_setup_updater_helpers_and_facade_monkeypatch_propagation(
                 200,
                 text=json.dumps(
                     {
-                        "latest_version": "0.9.9",
+                        "latest_version": latest_version,
                         "latest_poe2_patch": POE2_PATCH,
                         "live_poe2_patch": POE2_PATCH,
                     }
@@ -1126,7 +1144,8 @@ def test_setup_updater_helpers_and_facade_monkeypatch_propagation(
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr("poe2brain.setup_tools.httpx.Client", _mock_client)
     status = updater.get_update_status(force_refresh=True, allow_in_tests=True)
-    assert status.latest_version == "0.9.9"
+    assert status.latest_version == latest_version
+    assert status.update_available
     assert len(seen_urls) == 1
 
     updater.clear_update_check_cache()

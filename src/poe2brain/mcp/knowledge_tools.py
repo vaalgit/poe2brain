@@ -19,6 +19,8 @@ from poe2brain.config import (
     set_preferred_language,
 )
 from poe2brain.mcp import common
+from poe2brain.mcp.core_tools import poe2_search_knowledge as poe2_search_knowledge
+from poe2brain.mcp.core_tools import poe2_status as poe2_status
 from poe2brain.models.knowledge import (
     POE2_STASH_REGEX_MAX_CHARS,
     RegexDomain,
@@ -28,7 +30,6 @@ from poe2brain.models.knowledge import (
 )
 
 
-@common._mcp_tool
 def poe2_init(
     realm: GameRealm,
     lang: LanguageCode | None = None,
@@ -40,31 +41,6 @@ def poe2_init(
     return {"game_realm": resolved_realm.value, "language": resolved_lang}
 
 
-@common._mcp_tool
-def poe2_status(rate_limits: bool = False, plan_for: str | None = None) -> dict[str, Any]:
-    """Readiness, rate limits or call plan."""
-
-    def _run() -> dict[str, Any]:
-        if plan_for is not None:
-            from poe2brain.mcp.planner import execute_plan
-
-            return execute_plan(plan_for)
-        status = common.collect_engine_status()
-        upd = status.update
-        if upd and upd.should_notify and upd.latest_version and not upd.patch_outdated:
-            from poe2brain.setup.updater import mark_update_notified
-
-            mark_update_notified(upd.latest_version)
-        result = status.model_dump(mode="json")
-        if rate_limits:
-            from poe2brain.http import execute_rate_limits
-
-            result.update(execute_rate_limits())
-        return result
-
-    return common._safe_tool_call(_run, include_runtime_notices=False)
-
-
 _MAX_BATCH_KNOWLEDGE_QUERIES = 12
 
 
@@ -73,6 +49,7 @@ def _run_single_knowledge_search(
     *,
     category: str | None,
     limit: int,
+    include_unobtainable: bool = False,
 ) -> dict[str, Any]:
     cat_norm = category.strip().lower() if category else ""
     svc = common.get_knowledge_service()
@@ -95,68 +72,34 @@ def _run_single_knowledge_search(
     if cat_norm in ("milestone", "milestones", "progression"):
         stage = query.strip().lower() or "all"
         return svc.inspect_milestones(stage=stage).model_dump(mode="json")
-    records = svc.search(query, category=category, limit=limit)
-    return {
+    if cat_norm in ("sleeper", "sleepers"):
+        sub_cat = query.strip().lower()
+        eff_cat = sub_cat if sub_cat in ("all", "skills", "combos", "uniques") else "all"
+        return execute_scan_sleepers(category=eff_cat, limit=limit)
+    if cat_norm in ("tree", "passive_tree", "passives_all"):
+        return svc.search_passive_tree(query, limit=limit).model_dump(mode="json")
+    records = svc.search(
+        query,
+        category=category,
+        limit=limit,
+        include_unobtainable=include_unobtainable,
+    )
+    payload: dict[str, Any] = {
         "query": query,
         "category": category,
         "count": len(records),
         "results": [r.model_dump(mode="json") for r in records],
     }
-
-
-@common._mcp_tool
-def poe2_search_knowledge(
-    query: str = "",
-    category: str | None = None,
-    limit: int = 12,
-    queries: list[str] | None = None,
-    patch_feed: bool = False,
-    since: str | None = None,
-    source: Literal["sqlite", "wiki"] = "sqlite",
-    campaign: bool = False,
-    act: int | None = None,
-    client_log: str | None = None,
-    class_name: str | None = None,
-) -> dict[str, Any]:
-    """Search data (≤12 queries), wiki, patches or campaign."""
-
-    def _search(term: str, count: int) -> dict[str, Any]:
-        if patch_feed:
-            from poe2brain.knowledge.patch_feed import execute_patch_feed
-
-            return execute_patch_feed(term, since=since, limit=count)
-        return _run_single_knowledge_search(term, category=category, limit=count)
-
-    def _run() -> dict[str, Any]:
-        if source == "wiki":
-            from poe2brain.knowledge.community import execute_community_wiki
-
-            if queries is not None or category:
-                raise ValueError("Wiki lookup takes a single query without a category.")
-            return execute_community_wiki(query)
-        if campaign:
-            from poe2brain.knowledge.campaign import execute_campaign_route, execute_campaign_status
-
-            db = common.get_knowledge_service().db
-            if client_log is not None:
-                return execute_campaign_status(db, client_log.splitlines(), class_name)
-            return execute_campaign_route(db, act)
-        if queries is not None:
-            cleaned = [str(q).strip() for q in queries if str(q).strip()]
-            if not cleaned:
-                raise ValueError("Provide at least one non-empty query in `queries`.")
-            per_limit = max(1, min(int(limit), 6))
-            items = [_search(q, per_limit) for q in cleaned[:_MAX_BATCH_KNOWLEDGE_QUERIES]]
-            return {
-                "batch": True,
-                "category": category,
-                "count": len(items),
-                "truncated": len(cleaned) > _MAX_BATCH_KNOWLEDGE_QUERIES,
-                "queries": items,
-            }
-        return _search(query, limit)
-
-    return common._safe_tool_call(_run)
+    if not include_unobtainable:
+        filtered = svc.find_filtered_unobtainable_gems(query, category=category)
+        if filtered:
+            names = ", ".join(item["name"] for item in filtered[:5])
+            payload["filtered_unobtainable"] = filtered
+            payload["warning"] = (
+                f"[1.0已移除/不可获取] Filtered {len(filtered)} unobtainable gem(s): "
+                f"{names} (pass include_unobtainable=True to include historical entries)."
+            )
+    return payload
 
 
 def execute_explain_mechanic(
@@ -184,7 +127,6 @@ def execute_explain_mechanic(
     return svc.explain_mechanic(clean_topic, limit=limit, compact=compact).model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_explain_mechanic(
     topic: str = "",
     limit: int = 4,
@@ -247,15 +189,17 @@ def execute_inspect_companion(
     )
 
 
-@common._mcp_tool
-def poe2_inspect_gem(name: str) -> dict[str, Any]:
+def poe2_inspect_gem(name: str, include_unobtainable: bool = False) -> dict[str, Any]:
     """Gem stats and variants."""
     return common._safe_tool_call(
-        lambda: common.get_knowledge_service().inspect_gem(name).model_dump(mode="json")
+        lambda: (
+            common.get_knowledge_service()
+            .inspect_gem(name, include_unobtainable=include_unobtainable)
+            .model_dump(mode="json")
+        )
     )
 
 
-@common._mcp_tool
 def poe2_inspect_base(name: str, ilvl: int = 82) -> dict[str, Any]:
     """Implicits and T1 affixes."""
     return common._safe_tool_call(
@@ -267,7 +211,6 @@ def poe2_inspect_base(name: str, ilvl: int = 82) -> dict[str, Any]:
     )
 
 
-@common._mcp_tool
 def poe2_inspect_unique(name: str) -> dict[str, Any]:
     """Mods and chanceability."""
     return common._safe_tool_call(
@@ -275,7 +218,6 @@ def poe2_inspect_unique(name: str) -> dict[str, Any]:
     )
 
 
-@common._mcp_tool
 def poe2_inspect_augment(query: str, limit: int = 8) -> dict[str, Any]:
     """Runes, cores, idols and recipes."""
 
@@ -352,7 +294,6 @@ def execute_meta_ladder(
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_inspect_ascendancy(
     name_or_class: str | None = None,
     class_filter: str | None = None,
@@ -508,7 +449,6 @@ def execute_regex(
     return out
 
 
-@common._mcp_tool
 def poe2_meta_ladder(
     league: str = DEFAULT_LEAGUE,
     top_n: int = 200,
@@ -526,7 +466,6 @@ def poe2_meta_ladder(
     )
 
 
-@common._mcp_tool
 def poe2_regex(
     domain: RegexDomain = "auto",
     preset: str | None = None,
@@ -674,7 +613,6 @@ def execute_tablet_plan(
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_tablet_plan(
     mode: TabletToolMode | Literal["atlas"] = "plan",
     goal: str = "currency",
@@ -756,7 +694,6 @@ def execute_relic_plan(
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_relic_plan(
     mode: RelicToolMode = "plan",
     goal: str = "honour_cap",
@@ -784,3 +721,23 @@ def poe2_relic_plan(
             max_chars=max_chars,
         )
     )
+
+
+def execute_scan_sleepers(
+    *,
+    category: Literal["all", "skills", "combos", "uniques"] = "all",
+    limit: int = 10,
+) -> dict[str, Any]:
+    return (
+        common.get_knowledge_service()
+        .scan_sleepers(category=category, limit=limit)
+        .model_dump(mode="json")
+    )
+
+
+def poe2_scan_sleepers(
+    category: Literal["all", "skills", "combos", "uniques"] = "all",
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Scan patch-delta and gamedata combo sleepers."""
+    return common._safe_tool_call(lambda: execute_scan_sleepers(category=category, limit=limit))

@@ -8,6 +8,7 @@ import json
 
 from poe2brain.config import POE2_PATCH
 from poe2brain.i18n.resolver import translate_query
+from poe2brain.knowledge.affinities import SOVEREIGN, affinity_catalog, granted_affinity
 from poe2brain.knowledge.db import GamedataDB
 from poe2brain.knowledge.inspectors.models import UniqueInspection
 from poe2brain.knowledge.mechanics import (
@@ -16,7 +17,11 @@ from poe2brain.knowledge.mechanics import (
     extract_query_tokens,
     sanitize_fts5_query,
 )
-from poe2brain.knowledge.patch_deltas import Patch10Delta, lookup_1_0_delta
+from poe2brain.knowledge.patch_deltas import (
+    Patch10Delta,
+    lookup_1_0_delta,
+    merge_unique_1_0_delta_mods,
+)
 
 _UNIQUE_DROP_SOURCE_OVERRIDES: dict[str, tuple[str, bool, str | None]] = {
     "temporalis": (
@@ -111,7 +116,8 @@ def _resolve_unique_drop_meta(
 
 
 def inspect_unique(db: GamedataDB, name: str) -> UniqueInspection:
-    q = translate_query(db, name.strip(), "unique")
+    rolls = [a for line in name.splitlines() if (a := granted_affinity(line))]
+    q = SOVEREIGN if rolls else translate_query(db, name.strip(), "unique")
     if not q:
         raise LookupError("Unique item name cannot be empty.")
 
@@ -187,7 +193,21 @@ def inspect_unique(db: GamedataDB, name: str) -> UniqueInspection:
                         break
 
     if row is None:
-        raise LookupError(f"No PoE2 {POE2_PATCH} unique item found matching '{name}'.")
+        import difflib
+
+        all_uniques = [
+            str(r["name"])
+            for r in db.query_all("SELECT DISTINCT name FROM uniques WHERE is_live_poe2 = 1")
+        ]
+        low_to_name = {u.casefold(): u for u in all_uniques}
+        close_keys = difflib.get_close_matches(
+            q_norm.casefold(), list(low_to_name.keys()), n=3, cutoff=0.6
+        )
+        suggestions = [low_to_name[k] for k in close_keys]
+        did_you_mean = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+        raise LookupError(
+            f"No PoE2 {POE2_PATCH} unique item found matching '{name}'.{did_you_mean}"
+        )
 
     cols = set(row.keys())
     base_type = str(row["base_type"])
@@ -217,10 +237,19 @@ def inspect_unique(db: GamedataDB, name: str) -> UniqueInspection:
     unique_delta = unique_delta_fallback or lookup_1_0_delta(
         str(row["name"]), entity_type="unique", db=db
     )
+    if unique_delta is not None:
+        explicits = merge_unique_1_0_delta_mods(
+            resolved_name,
+            explicits,
+            delta=unique_delta,
+            db=db,
+        )
 
     return UniqueInspection(
         id=str(row["id"]),
         name=resolved_name,
+        affinities=rolls
+        or (list(affinity_catalog().values()) if resolved_name == SOVEREIGN else []),
         base_type=base_type,
         item_class=item_class,
         slot_category=slot_cat,

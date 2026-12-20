@@ -17,11 +17,19 @@
 
 ---
 
-## 工作流 1：挖掘冷门高伤高速黑马 BD → 找过渡快照
+## 工作流 1：赛前/开服黑马乘区扫描 → 软核交易天梯 `90+/All` 爬梯比与过渡快照
+
+> **软核交易（Softcore Trade）铁律**：赛前与 Day-0 必须**先跑机制乘区扫描器**（`poe2 wiki sleepers`），再与中文（B 站最新发布机制向 UP / NGA）+ 英文（Mobalytics / Reddit）双技能联动理论三角互证；开服后同时核对 `lv90_to_all_ratio`（`90+/All` 冲级倍增比）过滤“剧情人气陷阱”；遇到 `sheet_dps_unreliable: true` 的复合机制 BD（碎片合并、`more rapidly` 加速持续伤、资源/热量翻倍、地面 150% 武器伤继承），**严禁凭 PoB2 单技能裸面板淘汰**！
 
 ```bash
-# 1. 一键搜索冷门、高真实攻坚 DPS、高移速黑马 BD（自动排除天价永恒时刻）
+# 0. 【赛前 / Day-0 必跑】扫描补丁差分 × 解包 skill_mechanics × 异品质 × 瞬回溢出暗金黑马
+uv run poe2 wiki sleepers --limit 10 --json
+
+# 1. 搜索软核交易冷门高移速黑马 BD（自动豁免 90+ 级 sheet_dps_unreliable 复合机制 BD 的裸面板门槛）
 uv run poe2 ninja search --preset sleeper --limit 5
+
+# 1b. 核对软核交易天梯占比与 90+/All 冲级倍增比（lv90_to_all_ratio，剔除 HC/SSF 权重干扰）
+uv run poe2 wiki meta --json
 
 # 2. 自定义反向排除（逗号分隔，前缀 ! 表示排除）
 uv run poe2 ninja search \
@@ -40,11 +48,14 @@ uv run poe2 pob compare --slot-a early --slot-b main --dewater
 
 ---
 
-## 工作流 2：PoB2 真实面板体检 → 词缀溯源 → 辅助与范围珠宝优化
+## 工作流 2：PoB2 真实面板体检（含未建模复合乘区 & 单武器双套装拆树） → 词缀溯源 → 辅助与范围珠宝优化
 
 ```bash
-# 1. 剥离虚假战神配置，暴露真实巅峰 Boss DPS、移速、CI 状态与前 5 大瓶颈
-uv run poe2 pob audit --slot main
+# 1. 剥离虚假战神配置，输出完整 JSON 检查 sheet_dps_unreliable / unmodeled_combo_factors（避免仅凭未建模复合机制的裸面板淘汰构筑）与前 5 大瓶颈
+uv run poe2 pob audit --slot main --json --full
+
+# 1b. 核对单武器锁双武器套装（Ⅰ 主输出 / Ⅱ 铺垫冷却范围，Weapon 1 Swap 锁同一把武器）的天赋点利用与切套安全性
+uv run poe2 pob tree --mode weapon-set --slot main --json
 
 # 2. 硬核 / 巅峰 Boss 生存审计（查一击线、流血中毒穿盾、护符与防御洗点）
 uv run poe2 pob hc-audit --slot main --top-nodes 5
@@ -64,15 +75,25 @@ uv run poe2 pob what-if --slot main --borrow-from ref --borrow-slot "Weapon 1" -
 
 ---
 
-## 工作流 3：预算内市集按 PoB2 权重找提升 & 四倍仓一键分拣
+## 工作流 3：属性性价比精选直买 (Top-K Picks)、预算内 PoB2 找提升 & 四倍仓一键分拣
+
+> **铁律（严禁甩原始列表 / 单看最低价 / 泛泛链接）：** 国际服购买装备、暗金（如兽腹 / 火花之花）、珠宝、首饰、技能与辅助宝石时，**必须精选最多 Top 2–3 件属性性价比最高的挂单**（若符合条件的挂单不足 2 件，即仅返回 0 或 1 件，则如实汇报实际命中的挂单并说明数量不足，绝不编造挂单），并严格遵守两条市集铁律（国服因市集需登录会返回 `top_picks=[]` 与 `fallback_search_url`，请改为复制装备文本走离线 `poe2 trade import-text` / `poe2_plan_upgrades` 排序并明确提示缺少直达购买链接）：
+> 1. **卖家锁定缩小搜索链接 (`buy_url`)：** 每条精选必须展示 `item_name`、卖家账号 `seller_account`、精确词缀与分位、统一崇高/神圣价格、同档中位价折扣（及 PoB2 每崇高提升率），且 `buy_url` 锁定 `trade_filters.filters.account.input = seller_account`（配合精确名称/基底、挂单状态、一口价、`ilvl`、孔数及至多两条关键词缀下限），另附 1 条更宽的阈值兜底搜索链接 `fallback_search_url` 防售罄。由于 Trade2 URL 不包含挂单 ID，同一卖家的多件同价相似装备仍可能同时命中，购买前请务必核对具体挂单与词缀数值。
+> 2. **双路采集 (`price: asc` + `price.max` 内属性降序) 与全词缀层评分：** 绝不只看 `price: asc` 首页的 2C 零孔白板垃圾！在 `price.max` 预算上限内尝试同时合并「最低价」与「高词缀 / 加权和 / 带孔降序」两路候选并去重（若第二路请求报错或触发限流，工具会输出告警及 `retry_after_seconds` 并仅返回第一路结果，此时高数值挂单可能未被采样），且完整解析评分 PoE2 **全部词缀层**——包括已镶嵌符文/魂核 `runeMods`（如兽腹自带双孔 `+111 最大生命` 或奥尔杜尔遗产符文）、项链预涂油 `enchantMods`、瓦尔腐化词缀、`implicitMods`、`desecratedMods`（亵渎）、`fracturedMods`（分裂）、孔数 `sockets` 与品质 `quality`。
 
 ```bash
+# 0. 属性性价比精选直买（默认 --top-k 3，自动去重同卖家刷屏、识别暗金 SQLite 词缀区间与同档中位价折扣）
+uv run poe2 trade picks --unique "Belly of the Beast" --max-price 50ex --top-k 3
+uv run poe2 trade picks -c ring -s "life >= 70" -w "total res:2" -w "life:1" --max-price 30ex
+uv run poe2 trade picks --shopping-list shopping.json --top-k 3
+
 # 1. 自动按 PoB2 真实边际权重搜市集，自动给未腐化装备补满 20% 品质 + 孔位 + 高级符文
-#    再按真实总成本与 DPS/EHP 性价比排序
+#    加 --curate 直接输出 Top 3 最高性价比直买推荐
 uv run poe2 trade upgrades \
   --equip-slot "Weapon 1" \
   --max-exalted 50 \
-  --slot main
+  --slot main \
+  --curate --top-k 3
 
 # 2. 单件装备 Ctrl+C 实时估价（结合全服行情并标记压价异常号）
 uv run poe2 trade check --file item.txt

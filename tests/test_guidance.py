@@ -185,7 +185,7 @@ def test_wiki_search_and_gaps(wiki_http):
 
 @pytest.fixture(scope="module")
 def schemas():
-    return {t.name: t.inputSchema for t in asyncio.run(common.get_mcp_server().list_tools())}
+    return {t.name: t.inputSchema for t in asyncio.run(common.get_mcp_server("full").list_tools())}
 
 
 @pytest.mark.parametrize(

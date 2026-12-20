@@ -13,6 +13,7 @@ from typing import Any
 from pydantic import TypeAdapter
 
 from poe2brain.config import get_cache_dir
+from poe2brain.crafting import mechanics
 from poe2brain.crafting.pool import CraftingState, ModPoolEngine
 from poe2brain.crafting.steps import resolve_step, roll_text, rolled_state
 from poe2brain.models.enums import ItemRarity
@@ -74,9 +75,13 @@ def _view(engine: ModPoolEngine, state: CraftingState) -> dict[str, Any]:
             {
                 "id": m.mod_id,
                 "side": m.affix_side.value,
-                "tier": m.display_tier,
+                "tier": None
+                if m.pending_mark or m.mod_type == mechanics.OperatorKind.BLOODMARK.value
+                else m.display_tier,
                 "text": m.stat_text,
                 "fractured": m.fractured,
+                "pending_mark": m.pending_mark,
+                "reforged_by": m.reforged_by,
                 "desecrated": m.is_desecrated,
             }
             for m in state.mods
@@ -101,6 +106,8 @@ def execute_practice(
     apply: str | None = None,
     undo: bool = False,
     omens: list[str] | None = None,
+    mod_index: int | None = None,
+    exploit_mode: bool = False,
 ) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
         raise ValueError("Use letters, digits, underscores or hyphens for the session name.")
@@ -128,16 +135,41 @@ def execute_practice(
             records.pop()
         state = _STATE.validate_python(records[-1]["state"])
         if apply is not None:
-            spec, _ = resolve_step(engine, state, apply, omens or [])
             rng = random.Random(f"{seed}:{len(records)}")
-            nxt = engine.sample_transition(state, spec.lever.name, omens, set(), rng)
+            if apply.lower() == "reforge":
+                if omens or mod_index is not None:
+                    raise ValueError("Reforge reveals all marks together without Omens")
+                action = "reforge"
+                nxt = engine.kernel.reforge(state, rng, exploit_mode=exploit_mode)
+            elif mod_index is not None:
+                if omens:
+                    raise ValueError("Marks do not take Omens")
+                lever = engine.resolve_lever(apply)
+                action = f"{lever.name} #{mod_index}"
+                nxt = engine.kernel.mark(state, lever, mod_index - 1)
+            else:
+                lever = engine.resolve_lever(apply)
+                if (op := engine.kernel.operator_for(lever)) and op.rule.chooses_modifier:
+                    raise ValueError(f"Choose a modifier for {lever.name} with --mod-index")
+                spec, _ = resolve_step(engine, state, apply, omens or [])
+                action = spec.lever.name
+                if (
+                    spec.kind == mechanics.OperatorKind.FRACTURE
+                    and any(m.pending_mark for m in state.mods)
+                    and not (exploit_mode and mechanics.FRACTURE_TRANSFER_AVAILABLE)
+                ):
+                    raise ValueError(
+                        f"Mark transfer needs exploit_mode. {mechanics.TRANSFER_WARNING}"
+                    )
+                nxt = engine.sample_transition(state, action, omens, set(), rng)
             if nxt == state and all(a is b for a, b in zip(state.mods, nxt.mods, strict=True)):
-                raise ValueError(f"No eligible modifiers for {spec.lever.name}.")
+                raise ValueError(f"No eligible modifiers for {action}.")
             nxt.mods = [replace(m, stat_text=roll_text(m.stat_text, rng)) for m in nxt.mods]
             state = nxt
             records.append(
                 {
-                    "action": spec.lever.name,
+                    "action": action,
+                    "exploit_mode": exploit_mode,
                     "omens": omens or [],
                     "state": _STATE.dump_python(state, mode="json"),
                 }
@@ -146,11 +178,15 @@ def execute_practice(
         _atomic_write_text(path, json.dumps({"seed": seed, "records": records}))
     return {
         "session": session,
+        "warnings": [mechanics.TRANSFER_WARNING]
+        if any(r.get("exploit_mode") for r in records)
+        else [],
         "seed": seed,
         "step": len(records) - 1,
         "history": [
             {
                 "action": r["action"],
+                "exploit_mode": r.get("exploit_mode", False),
                 "omens": r.get("omens", []),
                 "mods": [m["stat_text"] for m in r["state"]["mods"]],
             }

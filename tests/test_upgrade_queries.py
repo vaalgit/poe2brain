@@ -296,3 +296,64 @@ def test_equipped_slot_spirit_falls_back_to_raw_text_without_explain_calc() -> N
 
     assert _equipped_slot_spirit(_NoExplainService(), "Body Armour", "main", items) == 45  # type: ignore[arg-type]
     assert _equipped_slot_spirit(_FailingExplainService(), "Body Armour", "main", items) == 45  # type: ignore[arg-type]
+
+
+def test_pathfinder_bow_under_two_ex_samples_power_before_price(pob_daemon_socket):
+    trade = Mock(spec=Trade2Client)
+    orders = []
+
+    def search(payload, *, league, securable_only, sort):
+        orders.append(sort)
+        filters = payload["query"]["filters"]
+        assert filters["trade_filters"]["filters"]["price"]["max"] == 2
+        assert filters["req_filters"]["filters"]["lvl"]["max"] == 53
+        ids = ["cheap"] if sort != {"pdps": "desc"} else ["over", "peak"]
+        return TradeSearchResponse(id="bows", result=ids, total=150, trade_url="trade/bows")
+
+    trade.search.side_effect = search
+    trade.fetch.side_effect = lambda ids, **kw: ids
+
+    def listing(key):
+        price = {"cheap": 0.1, "peak": 2, "over": 3}[key]
+        roll = {"cheap": 10, "peak": 120, "over": 160}[key]
+        return TradeListing(
+            listing_id=key,
+            base_type="Tribal Bow",
+            price_amount=price,
+            price_currency="exalted",
+            price_exalted=price,
+            fee=1,
+            account_name=key,
+            pob_item_text=(f"Rarity: Rare\n{key}\nTribal Bow\nImplicits: 0\n"
+                           f"{roll}% increased Physical Damage"),
+        )
+
+    trade.parse_listings.side_effect = lambda ids, **kw: [listing(key) for key in ids]
+    with BuildService(
+        bridge=Pob2Bridge(socket_path=pob_daemon_socket), owns_bridge=True, trade_client=trade
+    ) as svc:
+        svc.create_character("Ranger", "Pathfinder", level=53, slot="uq_bow")
+        svc.equip_item(
+            "Rarity: NORMAL\nTribal Bow\nImplicits: 0", target_slot="Weapon 1", slot="uq_bow"
+        )
+        svc.set_gem_links(["Lightning Arrow 12"], slot="uq_bow", include_in_full_dps=False)
+
+        def sample(sort):
+            return svc.find_live_slot_upgrades(
+                "Weapon 1",
+                build_slot="uq_bow",
+                max_price_exalted=2,
+                normalize_craft_topoff=False,
+                candidate_limit=1,
+                sort=sort,
+            )
+
+        best = sample(None)
+        assert orders[0] == {"pdps": "desc"} and {"price": "asc"} not in orders
+        assert best.candidates[0].listing.listing_id == "peak"
+        orders.clear()
+        cheap = sample("price_asc")
+        assert orders == [{"price": "asc"}]
+        assert cheap.candidates[0].listing.listing_id == "cheap"
+        assert (best.candidates[0].upgrade_diff.full_dps_delta >
+                cheap.candidates[0].upgrade_diff.full_dps_delta)

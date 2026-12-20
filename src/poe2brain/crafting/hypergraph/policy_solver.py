@@ -29,6 +29,7 @@ from poe2brain.crafting.hypergraph.models import (
     _PolicyEvalMetrics,
 )
 from poe2brain.crafting.mdp_solver import _INT_TO_RARITY, _percentile
+from poe2brain.crafting.mechanics import OperatorKind
 from poe2brain.models.crafting import CraftPolicyStep, CraftProfilePlan
 
 
@@ -87,7 +88,7 @@ class _PolicySolverMixin:
             for tr in trs:
                 ap_bc(tr.cost_ex + tr.extra_penalty_ex)
                 ap_rc(tr.cost_ex)
-                ap_ic(1 if tr.action_idx >= 0 else 0)
+                ap_ic(self.actions[tr.action_idx].clicks if tr.action_idx >= 0 else 0)
                 ap_cp(tr.collateral_brick_prob)
                 f_i = tr.chaos_floor_idx
                 ap_cf(f_i)
@@ -311,7 +312,7 @@ class _PolicySolverMixin:
                 p_self = 0.0
                 sg = tr.cost_ex + tr.extra_penalty_ex
                 sc = 0.0
-                sk = 0.0 if tr.action_idx < 0 else 1.0
+                sk = 0.0 if tr.action_idx < 0 else float(self.actions[tr.action_idx].clicks)
                 sb = 0.0
                 if n_jp:
                     s_gam = [0.0] * n_jp
@@ -364,7 +365,7 @@ class _PolicySolverMixin:
                         assert outs is not None
                         rg = tr.cost_ex + tr.extra_penalty_ex
                         rc = 0.0
-                        rk = 0.0 if tr.action_idx < 0 else 1.0
+                        rk = 0.0 if tr.action_idx < 0 else float(self.actions[tr.action_idx].clicks)
                         rb = 0.0
                         for nid, pr in outs:
                             j_pos = pos.get(nid)
@@ -415,7 +416,11 @@ class _PolicySolverMixin:
                             assert outs is not None
                             ng = tr.cost_ex + tr.extra_penalty_ex
                             nc = 0.0
-                            nk = 0.0 if tr.action_idx < 0 else 1.0
+                            nk = (
+                                0.0
+                                if tr.action_idx < 0
+                                else float(self.actions[tr.action_idx].clicks)
+                            )
                             nb = 0.0
                             for nid, pr in outs:
                                 if nid != 0:
@@ -524,7 +529,7 @@ class _PolicySolverMixin:
         #   tag=0: (probs_tup, getter, outs)
         # raw_chaos entry: (tag, base_c, is_click, col_p, local_i, f_i, *payload)
         raw_action_states: list[tuple[int, int, list[tuple[Any, ...]], list[tuple[Any, ...]]]] = []
-        raw_state_costs: list[list[tuple[float, bool, float]]] = [[] for _ in range(n_states)]
+        raw_state_costs: list[list[tuple[float, int, float]]] = [[] for _ in range(n_states)]
         active_rids_sets: list[set[int]] = [set() for _ in range(n_chaos_floors)]
 
         for s in range(1, n_states):
@@ -557,12 +562,12 @@ class _PolicySolverMixin:
                 jp_decisions.append((s, jp_idx, trs[0].outcomes[0][0]))
                 continue
 
-            scosts: list[tuple[float, bool, float]] = []
+            scosts: list[tuple[float, int, float]] = []
             direct_raw: list[tuple[Any, ...]] = []
             chaos_raw: list[tuple[Any, ...]] = []
             for local_i, tr in enumerate(trs):
                 base_c = tr.cost_ex + tr.extra_penalty_ex
-                is_click = tr.action_idx >= 0
+                is_click = self.actions[tr.action_idx].clicks if tr.action_idx >= 0 else 0
                 col_p = tr.collateral_brick_prob
                 scosts.append((base_c, is_click, col_p))
                 if tr.chaos_floor_idx >= 0:
@@ -765,7 +770,7 @@ class _PolicySolverMixin:
         has_add_click = add_click != 0.0
         state_bc: list[list[float]] = [
             [
-                base_c + (click_penalty_ex if is_c else 0.0) + collateral_penalty_ex * col_p
+                base_c + click_penalty_ex * is_c + collateral_penalty_ex * col_p
                 for base_c, is_c, col_p in scosts
             ]
             for scosts in raw_state_costs
@@ -780,9 +785,7 @@ class _PolicySolverMixin:
                     d_sw = [
                         (
                             t[0],
-                            t[1]
-                            + (click_penalty_ex if t[2] else 0.0)
-                            + collateral_penalty_ex * t[3],
+                            t[1] + click_penalty_ex * t[2] + collateral_penalty_ex * t[3],
                             *t[2:],
                         )
                         for t in d_raw
@@ -795,9 +798,7 @@ class _PolicySolverMixin:
                     c_sw = [
                         (
                             t[0],
-                            t[1]
-                            + (click_penalty_ex if t[2] else 0.0)
-                            + collateral_penalty_ex * t[3],
+                            t[1] + click_penalty_ex * t[2] + collateral_penalty_ex * t[3],
                             *t[2:],
                         )
                         for t in c_raw
@@ -1224,7 +1225,7 @@ class _PolicySolverMixin:
                             bc = dt[1]
                             if bc >= cutoff:
                                 break
-                            bc_eff = bc + add_click if dt[2] else bc
+                            bc_eff = bc + add_click * dt[2]
                             tag = dt[0]
                             if tag == 0:
                                 q = bc_eff
@@ -1379,7 +1380,7 @@ class _PolicySolverMixin:
                         bc = dt[1]
                         if bc >= cutoff:
                             break
-                        bc_eff = bc + add_click if (add_click and dt[2]) else bc
+                        bc_eff = bc + add_click * dt[2]
                         tag = dt[0]
                         if tag == 0:
                             q = bc_eff
@@ -1893,7 +1894,13 @@ class _PolicySolverMixin:
                 for nid, _ in tr.outcomes
                 if nid != _TERM_ID and nid != best_nxt and metrics.values_net[nid] >= cur_v - 1e-6
             }
-            if cur_st[8] != 0:
+            if act.transfer_branches:
+                p_progress = act.transfer_branches[0]["probability"]
+                on_miss = "follow_pending_mark_branch"
+            elif act.transfer_cleanup:
+                when_desc += " — orb on " + ("mark" if act.remaining_marks else "target")
+                on_miss = "continue_policy"
+            elif cur_st[8] != 0:
                 on_miss = "repeat_on_fractured_base"
             elif not self.can_restart:
                 on_miss = "repair_or_whittle"
@@ -1910,6 +1917,8 @@ class _PolicySolverMixin:
                 CraftPolicyStep(
                     step_index=step_idx,
                     when_state=when_desc,
+                    transfer_branches=list(act.transfer_branches) or None,
+                    exploit_mode=act.kind == OperatorKind.FRACTURE_TRANSFER,
                     recommended_action=act.label,
                     lever_ids=list(act.lever_ids),
                     step_cost_exalted=round(act.cost_ex, 4),

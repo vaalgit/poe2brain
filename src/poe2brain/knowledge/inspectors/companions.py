@@ -198,7 +198,18 @@ _PINNACLE_BOSS_SPECS: tuple[dict[str, Any], ...] = (
         "mechanic": "Atlas Citadel Pinnacle",
         "entry_item": "Faded + Ancient + Weathered Crisis Fragments (1 of each)",
         "source_like": "%arbiter of ash%",
-        "aliases": ("arbiter", "arbiter of ash", "burning monolith", "monolith", "citadel"),
+        "aliases": (
+            "arbiter",
+            "arbiter of ash",
+            "burning monolith",
+            "monolith",
+            "citadel",
+            "灰烬仲裁者",
+            "灰燼仲裁者",
+            "灰烬仲裁官",
+            "燃烧巨石",
+            "燃燒巨石",
+        ),
         "notes": [
             "Drop table scales with Atlas Pinnacle Difficulty (T0-T4); "
             "Prism of Belief & Sacred Flame unlock at higher difficulties.",
@@ -217,7 +228,19 @@ _PINNACLE_BOSS_SPECS: tuple[dict[str, Any], ...] = (
         "mechanic": "Breach",
         "entry_item": "Breachstone (300 Breach Splinters)",
         "source_like": "%xesht%",
-        "aliases": ("xesht", "xesht, we that are one", "twisted domain", "breach", "breachstone"),
+        "aliases": (
+            "xesht",
+            "xesht, we that are one",
+            "twisted domain",
+            "breach",
+            "breachstone",
+            "谢什",
+            "謝什",
+            "裂隙领主",
+            "裂隙領主",
+            "扭曲领域",
+            "扭曲領域",
+        ),
         "notes": [
             "Drops Hand of Wisdom and Action (Spiral Wraps), Controlled Metamorphosis, "
             "Skin of the Loyal, Choir of the Storm, The Pandemonius, Xoph's Blood, Beyond Reach.",
@@ -238,6 +261,11 @@ _PINNACLE_BOSS_SPECS: tuple[dict[str, Any], ...] = (
             "crux",
             "crux of nothingness",
             "ritual",
+            "迷雾之王",
+            "迷霧之王",
+            "虚无之核",
+            "虛無之核",
+            "祭祀",
         ),
         "notes": [
             "Drops Ingenuity (Utility Belt), From Nothing (Diamond), Pragmatism, "
@@ -252,7 +280,17 @@ _PINNACLE_BOSS_SPECS: tuple[dict[str, Any], ...] = (
         "mechanic": "Expedition",
         "entry_item": "Expedition Logbook (Area Level 79+, Olroth boss node)",
         "source_like": "%olroth%",
-        "aliases": ("olroth", "olroth, origin of the fall", "expedition", "logbook"),
+        "aliases": (
+            "olroth",
+            "olroth, origin of the fall",
+            "expedition",
+            "logbook",
+            "奥罗斯",
+            "奧羅斯",
+            "堕落之源",
+            "墮落之源",
+            "先祖秘藏",
+        ),
         "notes": [
             "Drops Olroth's Resolve (Ultimate Life Flask), Svalinn, Heroic Tragedy, "
             "Keeper of the Arc, and Olrovasara.",
@@ -267,7 +305,20 @@ _PINNACLE_BOSS_SPECS: tuple[dict[str, Any], ...] = (
         "mechanic": "Trial of the Sekhemas",
         "entry_item": "Djinn Barya (4-Trial, Area Level 75+)",
         "source_like": "%zarokh%",
-        "aliases": ("zarokh", "zarokh, the temporal", "sekhema", "sekhemas", "sanctum"),
+        "aliases": (
+            "zarokh",
+            "zarokh, the temporal",
+            "sekhema",
+            "sekhemas",
+            "sanctum",
+            "扎罗克",
+            "扎羅克",
+            "时空之主",
+            "時空之主",
+            "丝克玛",
+            "絲克瑪",
+            "试炼圣所",
+        ),
         "notes": [
             "Temporalis requires The Last Flame Incense Relic (No-Hit / 1 Max Honour run).",
             "Against the Darkness requires The Desperate Alliance Vase Relic.",
@@ -288,6 +339,10 @@ _PINNACLE_BOSS_SPECS: tuple[dict[str, Any], ...] = (
             "trial of chaos",
             "ultimatum",
             "chaos trial",
+            "试炼大师",
+            "試煉大師",
+            "混沌试炼",
+            "混沌試煉",
         ),
         "notes": [
             "Drops The Adorned, Mahuxotl's Machination, Hateforge, Glimpse of Chaos, "
@@ -302,7 +357,16 @@ _PINNACLE_BOSS_SPECS: tuple[dict[str, Any], ...] = (
         "mechanic": "Delirium",
         "entry_item": "Simulacrum (300 Simulacrum Splinters)",
         "source_like": "%kosis%",
-        "aliases": ("kosis", "simulacrum", "delirium", "omniphobia"),
+        "aliases": (
+            "kosis",
+            "simulacrum",
+            "delirium",
+            "omniphobia",
+            "科西斯",
+            "仿像",
+            "谵妄",
+            "譫妄",
+        ),
         "notes": [
             "Drops Megalomaniac (Diamond), Melting Maelstrom, Perfidy, Assailum, "
             "and Collapsing Horizon.",
@@ -315,7 +379,17 @@ _PINNACLE_BOSS_SPECS: tuple[dict[str, Any], ...] = (
         "mechanic": "Vaal Temple",
         "entry_item": "Vaal Temple Encounter",
         "source_like": "%atziri%",
-        "aliases": ("atziri", "atziri's vault", "vaal temple"),
+        "aliases": (
+            "atziri",
+            "atziri's vault",
+            "vaal temple",
+            "阿兹里",
+            "阿茲里",
+            "瓦尔神庙",
+            "瓦爾神廟",
+            "阿兹里宝库",
+            "阿茲里寶庫",
+        ),
         "notes": [
             "Drops Flesh Crucible, Atziri's Splendour, Atziri's Step, Atziri's Rule, "
             "Atziri's Contempt, and Drillneck.",
@@ -344,14 +418,25 @@ def inspect_boss(db: GamedataDB, name: str | None = None) -> BossCatalogReport:
     q_low = clean_q.lower() if clean_q else None
 
     if q_low:
+        q_candidates = [q_low]
+        if not q_low.isascii():
+            from poe2brain.i18n.resolver import _convert_chinese_script
+
+            for direction in ("t2s", "s2t"):
+                alt = _convert_chinese_script(q_low, direction)
+                if alt and alt not in q_candidates:
+                    q_candidates.append(alt)
         matched_specs = [
             spec
             for spec in _PINNACLE_BOSS_SPECS
-            if q_low == spec["boss_key"]
-            or q_low == spec["name"].lower()
-            or any(q_low == a or q_low in a or a in q_low for a in spec["aliases"])
-            or q_low in spec["name"].lower()
-            or q_low in spec["encounter"].lower()
+            if any(
+                cand == spec["boss_key"]
+                or cand == spec["name"].lower()
+                or any(cand == a or cand in a or a in cand for a in spec["aliases"])
+                or cand in spec["name"].lower()
+                or cand in spec["encounter"].lower()
+                for cand in q_candidates
+            )
         ]
         if not matched_specs:
             available = ", ".join(s["name"] for s in _PINNACLE_BOSS_SPECS)

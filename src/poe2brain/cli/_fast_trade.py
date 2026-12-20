@@ -111,7 +111,7 @@ def _get_regexes() -> dict[str, Any]:
     _COMPILED_RE = {
         "quality_header": re.compile(r"^Quality(?:\s*\((?P<qtype>[^)]+)\))?:\s*[+-]?(?P<val>\d+)%"),
         "requires": re.compile(
-            r"^Requires:\s*(?:Level[^\d,]*(?P<level>\d+))?"
+            r"^(?:Requires:?|Requirements:)\s*(?:Level[^\d,]*(?P<level>\d+))?"
             r"(?:.*?\b(?P<str>\d+)\s*(?:\([^)]+\)\s*)?(?:Strength|Str)\b)?"
             r"(?:.*?\b(?P<dex>\d+)\s*(?:\([^)]+\)\s*)?(?:Dexterity|Dex)\b)?"
             r"(?:.*?\b(?P<int>\d+)\s*(?:\([^)]+\)\s*)?(?:Intelligence|Int)\b)?"
@@ -1735,6 +1735,11 @@ def _parse_rarity_fast(r_str: str) -> str:
     return "normal"
 
 
+def _gem_socket_count(spec: str) -> int:
+    spec = spec.strip()
+    return int(spec) if spec.isdigit() else len(spec.replace("-", " ").split())
+
+
 def fast_parse_clipboard_item_dict(
     raw_text: str,
     *,
@@ -1866,6 +1871,9 @@ def fast_parse_clipboard_item_dict(
     fractured = False
     mirrored = False
     veiled_desecrated = False
+    from poe2brain.knowledge.affinities import granted_affinity
+
+    affinities = []
     granted_skills: list[str] = []
     mods: list[dict[str, Any]] = []
     unrecognized_mods: list[str] = []
@@ -1915,6 +1923,9 @@ def fast_parse_clipboard_item_dict(
 
         match_dom = "sanctum" if category == "Relic" and eff_domain == "explicit" else eff_domain
         tids = index.match_mod_trade_ids(clean_text, match_dom)
+        if match_dom == "explicit" and (affinity := granted_affinity(clean_text)):
+            affinities.append(affinity)
+            tids = [affinity["trade_stat_id"]]
         if (
             not tids
             and eff_domain in _UNRECOGNIZED_CHECK_DOMAINS
@@ -1980,13 +1991,13 @@ def fast_parse_clipboard_item_dict(
             if first.startswith("Sockets:"):
                 sock_spec = first.split(":", 1)[1].strip()
                 if is_gem_like:
-                    gem_sockets = len([tok for tok in sock_spec.split() if tok])
+                    gem_sockets = _gem_socket_count(sock_spec)
                 else:
                     rune_sockets = sock_spec.count("S")
                 continue
 
-        if first.startswith("Requires:"):
-            if rm := requires_re.match(first):
+        if first.startswith(("Requires:", "Requires Level", "Requirements:")):
+            if rm := requires_re.match(" ".join(sec)):
                 requirements = {
                     "level": int(rm.group("level") or 0),
                     "strength": int(rm.group("str") or 0),
@@ -2006,7 +2017,7 @@ def fast_parse_clipboard_item_dict(
                     if m_sp := spirit_res_re.search(line):
                         spirit_reservation = int(m_sp.group(1))
                 elif line.startswith("Sockets:"):
-                    gem_sockets = len([tok for tok in line.split(":", 1)[1].split() if tok])
+                    gem_sockets = _gem_socket_count(line.split(":", 1)[1])
                 elif line == "Corrupted":
                     corrupted = True
                 elif line == "Twice Corrupted":
@@ -2125,8 +2136,10 @@ def fast_parse_clipboard_item_dict(
 
         if (
             not seen_item_level
+            and granted_affinity(first) is None
             and area_level is None
             and category not in ("Jewel", "Abyss Jewel", "Relic")
+            and not index.match_mod_trade_ids(sec[0], "explicit")
             and not any(
                 ln.startswith(("{", "Grants Skill:"))
                 or any(ln.endswith(sfx) for sfx, _ in _SUFFIX_DOMAIN_MARKERS)
@@ -2149,6 +2162,7 @@ def fast_parse_clipboard_item_dict(
                 not index.has_exact_stat(probe_hash)
                 and not index.has_exact_stat(sec[0])
                 and not sec[0].startswith("Grants Skill:")
+                and granted_affinity(first) is None
             ):
                 continue
 
@@ -2285,6 +2299,7 @@ def fast_parse_clipboard_item_dict(
         "mirrored": mirrored,
         "veiled_desecrated": veiled_desecrated,
         "granted_skills": granted_skills,
+        "affinities": affinities,
         "mods": mods,
         "prefix_count": None,
         "suffix_count": None,

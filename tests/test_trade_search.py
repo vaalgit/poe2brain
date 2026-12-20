@@ -11,21 +11,23 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from typer.testing import CliRunner
 
-from poe2brain import mcp_server
 from poe2brain.cli import app
 from poe2brain.config import GameRealm
+from poe2brain.mcp import core_tools, knowledge_tools
 from poe2brain.models.builds import SlotStatWeights, StatWeightEntry
+from poe2brain.models.items import ParsedItem
 from poe2brain.trade import build_search
 from poe2brain.trade.ee2_bundle import get_default_bundle
+from poe2brain.trade.item_parser import resolve_trade_category
 from poe2brain.trade.link_builder import build_trade_link
 from poe2brain.trade.ranking import public_budget_body
-from poe2brain.trade.stat_matcher import STAT_ID_RE
+from poe2brain.trade.stat_matcher import STAT_ID_RE, build_natural_trade_query
 
 
 @pytest.fixture(autouse=True)
 def international(tmp_path, monkeypatch):
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
-    mcp_server.poe2_init(GameRealm.INTERNATIONAL)
+    knowledge_tools.poe2_init(GameRealm.INTERNATIONAL)
 
 
 def cli(*args):
@@ -74,7 +76,7 @@ def test_dedicated_filters_all_surfaces():
     result = build_trade_link(**args, live=False).trade2_query
     assert result["query"]["filters"] == expected
     assert cli("search", *flags)["trade2_query"] == result
-    assert mcp_server.poe2_trade_link(**args, live=False)["trade2_query"] == result
+    assert core_tools.poe2_trade_link(**args, live=False)["trade2_query"] == result
 
 
 @pytest.mark.parametrize(
@@ -158,7 +160,7 @@ def test_all_four_groups_keep_exact_link_and_hard_public_constraints():
     assert public["query"]["stats"] == groups[1:]
     assert public["sort"] == {"stat.explicit.stat_3299347043": "desc"}
     assert body == original
-    mcp = mcp_server.poe2_trade_link(
+    mcp = core_tools.poe2_trade_link(
         category="ring",
         stats="explicit:life:55:130",
         weighted_stats=["total res:2.5", "mana:-0.5"],
@@ -170,6 +172,16 @@ def test_all_four_groups_keep_exact_link_and_hard_public_constraints():
         live=False,
     )
     assert mcp["trade2_query"] == body
+    for link in (result, mcp):
+        assert any("click Sum" in note for note in link["warnings"])
+
+
+def test_weighted_link_respects_explicit_price_sort():
+    link = build_trade_link(
+        category="ring", weighted_stats=["total res:2"], sort="price_asc", live=False
+    )
+    assert link.trade2_query["sort"] == {"price": "asc"}
+    assert not any("click Sum" in note for note in link.warnings)
 
 
 @pytest.mark.parametrize(
@@ -314,7 +326,7 @@ def test_build_weights_measure_damage_and_fill_real_deficits(monkeypatch):
     assert "pseudo.pseudo_total_chaos_resistance" not in weights
     assert weights["explicit.stat_3981240776"] > 0
     stats["MainHitDamageType"] = "Physical"
-    bow = mcp_server.poe2_trade_link(category="bow", from_build="export", live=False, max_price=40)
+    bow = core_tools.poe2_trade_link(category="bow", from_build="export", live=False, max_price=40)
     assert bow["trade2_query"]["query"]["filters"]["equipment_filters"]["filters"]["pdps"] == {
         "min": 311
     }
@@ -326,7 +338,7 @@ def test_exact_gem_fields_and_conflicting_range():
     result = cli("search", "--category", "gem", "--gem-level", "19", "--gem-sockets", "5")
     expected = {"gem_level": {"min": 19, "max": 19}, "gem_sockets": {"min": 5, "max": 5}}
     assert result["trade2_query"]["query"]["filters"]["misc_filters"]["filters"] == expected
-    mcp = mcp_server.poe2_trade_link(category="gem", gem_level=19, gem_sockets=5, live=False)
+    mcp = core_tools.poe2_trade_link(category="gem", gem_level=19, gem_sockets=5, live=False)
     assert mcp["trade2_query"] == result["trade2_query"]
     with pytest.raises(ValueError, match="exceeds"):
         build_trade_link(gem_level=19, max_gem_level=17, live=False)
@@ -339,6 +351,19 @@ def test_exact_gem_fields_and_conflicting_range():
 def test_local_defensive_mod_resolution(category, expected):
     link = build_trade_link(category=category, stats=["es:25"], live=False)
     assert link.resolved_filters[0].trade_ids == [expected]
+
+
+def test_crest_shield_base_uses_shield_defence_weights():
+    base = "Blacksteel Crest Shield"
+    assert resolve_trade_category(ParsedItem(base_type=base)) == "armour.shield"
+    body = build_trade_link(base_type=base, max_price=10, live=False).trade2_query
+    assert body["sort"] == {"statgroup.0": "desc"}
+    group = body["query"]["stats"][0]
+    assert group["type"] == "weight"
+    assert {f["id"]: f["value"]["weight"] for f in group["filters"]} == {
+        "pseudo.pseudo_total_life": 1,
+        "pseudo.pseudo_total_resistance": 2,
+    }
 
 
 @pytest.mark.parametrize("alias", ["body", "body_armour", "body-armour", "chest"])
@@ -369,10 +394,25 @@ def test_timeless_conqueror_trade_options(conqueror, option, jewel):
     assert query["stats"][0]["filters"] == [
         {"id": "explicit.stat_3418580811", "value": {"option": option, "min": 1234, "max": 1234}}
     ]
-    by_id = build_trade_link(
-        stats=[f"explicit.stat_3418580811|{option}"], live=False
-    ).trade2_query["query"]
+    by_id = build_trade_link(stats=[f"explicit.stat_3418580811|{option}"], live=False).trade2_query[
+        "query"
+    ]
     assert by_id["stats"][0]["filters"][0]["value"] == {"option": option}
+
+
+def test_natural_trade_query_stat_options():
+    body = build_natural_trade_query(
+        stat_constraints=[
+            "fractured.forgemarked|1",
+            "explicit.forgemarked|1",
+            ("explicit.stat_3418580811|24", 1200, 1500),
+        ]
+    )
+    assert body["query"]["stats"][0]["filters"] == [
+        {"id": "fractured.forgemarked", "value": {"option": 1}},
+        {"id": "explicit.forgemarked", "value": {"option": 1}},
+        {"id": "explicit.stat_3418580811", "value": {"option": 24, "min": 1200, "max": 1500}},
+    ]
 
 
 def test_trade_stat_schema_covers_official_metadata():
@@ -385,10 +425,21 @@ def test_trade_stat_schema_covers_official_metadata():
         assert tid in ids
         query = build_trade_link(stats=[tid], live=False).trade2_query["query"]
         assert query["stats"][0]["filters"][0]["id"] == tid.partition("|")[0]
+    for tid, option, label in (
+        ("fractured.forgemarked|1", 1, "Forgemark (Weapons)"),
+        ("fractured.forgemarked|11", 11, "Bloodmarked by Komaki"),
+    ):
+        assert tid in ids
+        link = build_trade_link(stats=[tid], live=False)
+        assert link.resolved_filters[0].label == label
+        assert link.trade2_query["query"]["stats"][0]["filters"] == [
+            {"id": "fractured.forgemarked", "value": {"option": option}}
+        ]
     for bad in (
         "explicit.stat_",
         "crafted.stat_x",
         "explicit.forgemarked|",
+        "fractured.forgemarked|",
         "explicit.stat_3418580811|24|1",
         "skill.stat_no",
         "skill.fake_spell",

@@ -485,3 +485,140 @@ def test_live_export_gem_flagged_not_live_is_kept() -> None:
     bundle = {"skills": {"skills": [{"baseType": "圣焰羁绊", "inventoryId": "SkillGem1"}]}}
     root = ET.fromstring(wegame_bundle_to_pob2_xml(bundle)[0])
     assert root.find(".//Gem").get("nameSpec") == "Holyflame Link"
+
+
+@pytest.mark.parametrize("prop", ["符文结界", "符文結界", "符文保護"])
+def test_runic_ward_headers(prop, tmp_path, monkeypatch):
+    monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
+
+    from poe2brain.pob.cn import normalize_item_text_for_pob2
+    from poe2brain.trade.item_parser import parse_clipboard_item
+
+    raw = (
+        f"Rarity: Rare\nMagic Hat\nIron Crown\n--------\n{prop}：254\n--------\n+20 to maximum Life"
+    )
+    item = parse_clipboard_item(raw)
+    assert item.ward == 254
+    assert [m.raw_text for m in item.mods] == ["+20 to maximum Life"]
+    assert prop not in normalize_item_text_for_pob2(raw)
+    assert "Runic Ward: 254" in normalize_item_text_for_pob2(
+        f"Rarity: NORMAL\nIron Crown\n{prop}: 254"
+    )
+
+
+def _weapon_trigger_xml(label, implicit):
+    bundle = {
+        "equipments": {
+            "equipments": [
+                {
+                    "inventoryId": "Weapon3",
+                    "baseType": "Wand",
+                    "implicitMods": [f"Grants Skill: {implicit}"],
+                    "grantedSkills": [{"values": [[f"等级 20 {label}"]]}],
+                }
+            ]
+        },
+        "skills": {
+            "skills": [
+                {
+                    "baseType": label,
+                    "socketedItems": [{"baseType": "Rapid Attacks II", "support": True}],
+                }
+            ]
+        },
+    }
+    return wegame_bundle_to_pob2_xml(bundle)[0]
+
+
+@pytest.mark.parametrize(
+    "label, name, skill_id",
+    [
+        ("Bone Shrapnel", "Bone Shrapnel Explosion", "TriggeredBoneShrapnelOnPinPlayer"),
+        ("Ice Fragments", "Ice Fragments", "IceFragmentsPlayer"),
+    ],
+)
+def test_item_grant_uses_engine_name_and_prefers_native_active(label, name, skill_id):
+    xml = _weapon_trigger_xml(label, label)
+    assert xml.count("Grants Skill:") == 1 and f"Grants Skill: Level 20 {name}" in xml
+    active = ET.fromstring(xml).find(".//Skill/Gem")
+    assert active.get("nameSpec") == name and active.get("skillId") == skill_id
+
+
+def test_weapon_trigger_uses_engine_effect_with_supports(private_pob_service):
+    xml = _weapon_trigger_xml("陨坑", "Crater")
+    assert xml.count("Grants Skill:") == 1 and "Grants Skill: Level 20 Crater" in xml
+    group = ET.fromstring(xml).find(".//Skill")
+    assert group.get("source") == "Item:1:Withered Wand"
+    assert group.get("slot") == "Weapon 1 Set 3" and group.get("set3") == "true"
+    active = group.find("Gem")
+    assert active.get("skillId") == "TriggeredCraterFromEnduranceChargePlayer"
+    assert "gemId" not in active.attrib
+    svc = private_pob_service
+    stats = svc.load_build(xml, slot="trigger")
+    assert stats.weapon_set == 3
+    assert not any("Crater" in warning for warning in stats.unmodeled_1_0_elements)
+    assert not any("Unknown gem" in warning for warning in stats.import_warnings)
+    skill = svc.inspect_build("trigger")["skills"]["socketGroups"][0]
+    assert skill["sourceItemName"] == "Withered Wand"
+    assert skill["slot"] == "Weapon 1 Set 3"
+    assert skill["mainActiveSkillName"] == "Crater"
+    assert skill["gems"][0]["skillId"] == active.get("skillId")
+    assert skill["gems"][1]["name"] == "Rapid Attacks II"
+    assert skill["gems"][1]["isSupport"]
+    batch = svc.bridge.call(
+        "ablate_slots_batch",
+        {"slot": "trigger", "scenarios": [{"id": "weapon", "unequipSlots": [skill["slot"]]}]},
+    )
+    assert batch["results"][0]["reason"] == "main_skill_item_grant"
+    saved = svc.export_build(slot="trigger", fmt="xml")
+    svc.unequip_item(skill["slot"], slot="trigger")
+    assert not svc.inspect_build("trigger")["skills"]["socketGroups"]
+    svc.load_build(saved, slot="trigger")
+    restored = svc.inspect_build("trigger")["skills"]["socketGroups"][0]
+    assert restored["gems"] == skill["gems"]
+    svc.equip_item(
+        "Rarity: NORMAL\nWithered Wand\nImplicits: 0", target_slot=skill["slot"], slot="trigger"
+    )
+    assert not svc.inspect_build("trigger")["skills"]["socketGroups"]
+
+
+def test_triggered_client_label_and_support_do_not_collide():
+    skills = [
+        {"baseType": "Bone Shrapnel", "inventoryId": "Weapon"},
+        {"baseType": "Spark", "socketedItems": [{"baseType": "Crater", "support": True}]},
+    ]
+    xml, _ = wegame_bundle_to_pob2_xml({"skills": {"skills": skills}})
+    trigger, spark, support = ET.fromstring(xml).findall(".//Gem")
+    assert trigger.get("skillId") == "TriggeredBoneShrapnelOnPinPlayer"
+    assert spark.get("gemId").endswith("SkillGemSpark")
+    assert support.get("gemId").endswith("SupportGemCrater")
+
+
+def test_switchable_ascendancy_link_identity():
+    def group(name, ws, support):
+        return {
+            "baseType": name,
+            "weaponSet": ws,
+            "socketedItems": [{"baseType": support, "support": True}],
+        }
+
+    groups = [
+        group("大漠之沙", 1, "Rapid Attacks II"),
+        group("Sand of the Dunes", 1, "Rapid Attacks II"),
+        group("大漠之沙", 3, "Rapid Attacks II"),
+        group("大漠之沙", 1, "Elemental Penetration"),
+    ]
+    xml, _ = wegame_bundle_to_pob2_xml(
+        {
+            "roleInfo": {"role": {"class_name": "万兵之主"}},
+            "talentTree": {"talent_tree": {"hashes": [30726]}},
+            "skills": {"skills": groups},
+        }
+    )
+    skills = ET.fromstring(xml).findall(".//Skill")
+    assert [s.get("set3") for s in skills] == ["false", "true", "false"]
+    assert [s.findall("Gem")[1].get("nameSpec") for s in skills] == [
+        "Rapid Attacks II",
+        "Rapid Attacks II",
+        "Elemental Penetration",
+    ]

@@ -9,6 +9,7 @@ from typing import Any, Literal
 from poe2brain.config import CN_IMPORT_HELP, DEFAULT_LEAGUE, GameRealm, get_game_realm
 from poe2brain.knowledge.zh_aliases import BuildLanguage
 from poe2brain.mcp import common
+from poe2brain.mcp.core_tools import poe2_pob_audit as poe2_pob_audit
 from poe2brain.models.builds import GemEdit
 from poe2brain.pob.build_state import (
     execute_pob_checkpoint,
@@ -18,7 +19,6 @@ from poe2brain.pob.build_state import (
 from poe2brain.pob.slot_state import sync_local_save
 
 
-@common._mcp_tool
 def poe2_pob_load(
     source: str,
     slot: str = "main",
@@ -40,7 +40,6 @@ def poe2_pob_load(
     return common._safe_tool_call(_run, lang=lang, open_browser=open_browser or None)
 
 
-@common._mcp_tool
 def poe2_pob_stats(
     slot: str = "main",
     lang: BuildLanguage | None = None,
@@ -68,42 +67,6 @@ def poe2_pob_stats(
     return common._safe_tool_call(_run, lang=lang)
 
 
-@common._mcp_tool
-def poe2_pob_audit(
-    source: str | None = None,
-    slot: str = "main",
-    apply_dewater: bool = False,
-    lang: BuildLanguage | None = None,
-    open_browser: bool = False,
-    skill_group: int | None = None,
-    overcap_target: int = 30,
-    full: bool = False,
-) -> dict[str, Any]:
-    """Raw vs sustainable Pinnacle stats."""
-
-    def _run() -> dict[str, Any]:
-        from poe2brain.pob.slim import project_pob_audit
-
-        svc = common.get_build_service()
-        if source:
-            svc.load_build(source, slot=slot, skill_group=skill_group)
-            common.save_pob_slot_snapshot(svc, slot, new_build=True)
-        else:
-            common.ensure_pob_slot_loaded(svc, slot=slot, require_existing=True)
-        audit = svc.audit_build(
-            slot=slot,
-            apply_dewater=apply_dewater,
-            skill_group=skill_group,
-            overcap_target=overcap_target,
-            lang=lang,
-        )
-        if apply_dewater:
-            common.save_pob_slot_snapshot(svc, slot)
-        return project_pob_audit(audit.model_dump(mode="json"), full=full)
-
-    return common._safe_tool_call(_run, lang=lang, open_browser=open_browser or None)
-
-
 def _normalize_pob2_item_text(item_text: str) -> str:
     from poe2brain.pob.cn import normalize_item_text_for_pob2 as normalize_cn_item_text
 
@@ -111,7 +74,6 @@ def _normalize_pob2_item_text(item_text: str) -> str:
     return common.normalize_item_text_for_pob2(translated)
 
 
-@common._mcp_tool
 def poe2_pob_eval_item(
     equip_slot: str | None = None,
     item_text: str | None = None,
@@ -169,7 +131,6 @@ def poe2_pob_eval_item(
     return common._safe_tool_call(_run)
 
 
-@common._mcp_tool
 def poe2_pob_stat_weights(
     equip_slot: str,
     objective: str = "balanced",
@@ -197,7 +158,6 @@ def poe2_pob_stat_weights(
     return common._safe_tool_call(_run)
 
 
-@common._mcp_tool
 def poe2_pob_suggest_nodes(
     mode: Literal["perPoint", "total", "anoint", "megalomaniac", "search"] = "perPoint",
     slot: str = "main",
@@ -288,7 +248,6 @@ def poe2_pob_suggest_nodes(
     return common._safe_tool_call(_run, lang=lang)
 
 
-@common._mcp_tool
 def poe2_pob_optimize_runes(
     slot: str = "main",
     objective: Literal["balanced", "dps", "ehp", "spirit", "rarity"] = "balanced",
@@ -352,9 +311,7 @@ def execute_pob_compare(
         guide = parse_guide_text(guide_text)
         current = slot_a or slot_b
         common.ensure_pob_slot_loaded(svc, slot=current, require_existing=True)
-        return {
-            "target_checklist": svc.compare_target_checklist(current, guide, dewater=dewater)
-        }
+        return {"target_checklist": svc.compare_target_checklist(current, guide, dewater=dewater)}
 
     slot_a = slot_a or "early"
     common.ensure_pob_slot_loaded(svc, slot=slot_a, require_existing=True)
@@ -404,6 +361,7 @@ def execute_pob_hc_audit(
     death_recap: str | None = None,
     client_log: str | None = None,
     boss: str | None = None,
+    character_name: str | None = None,
 ) -> dict[str, Any]:
     from poe2brain.pob.hc_audit import audit_hc_readiness
 
@@ -417,6 +375,7 @@ def execute_pob_hc_audit(
         svc,
         death_recap=death_recap,
         client_log=client_log,
+        character_name=character_name,
         slot=slot,
         apply_dewater=apply_dewater,
         top_defensive_nodes=top_nodes,
@@ -439,7 +398,6 @@ def execute_pob_hc_audit(
     return out
 
 
-@common._mcp_tool
 def poe2_pob_compare(
     slot_a: str | None = None,
     slot_b: str = "main",
@@ -450,8 +408,19 @@ def poe2_pob_compare(
     peers: list[str] | None = None,
     peer_filter: dict[str, Any] | None = None,
     guide_text: str | None = None,
+    build_a: str | None = None,
+    build_b: str | None = None,
 ) -> dict[str, Any]:
-    """Compare slots, a guide or Ninja peers."""
+    """Compare slots (swap_safety.refund_now), a guide or Ninja peers."""
+    if build_a is not None or build_b is not None:
+        from poe2brain.pob.diff import diff_builds
+
+        def compare_inputs() -> dict:
+            if not build_a or not build_b:
+                raise ValueError("Supply both build_a and build_b")
+            return diff_builds(common.get_build_service(), build_a, build_b)
+
+        return common._safe_tool_call(compare_inputs, lang=lang)
     return common._safe_tool_call(
         lambda: execute_pob_compare(
             slot_a=slot_a,
@@ -467,7 +436,6 @@ def poe2_pob_compare(
     )
 
 
-@common._mcp_tool
 def poe2_pob_hc_audit(
     source: str | None = None,
     slot: str = "main",
@@ -478,8 +446,9 @@ def poe2_pob_hc_audit(
     death_recap: str | None = None,
     client_log: str | None = None,
     boss: str | None = None,
+    character_name: str | None = None,
 ) -> dict[str, Any]:
-    """Check boss survival and diagnose deaths."""
+    """Check boss survival and diagnose deaths. Pass character_name to count its named deaths."""
     return common._safe_tool_call(
         lambda: execute_pob_hc_audit(
             source=source,
@@ -487,6 +456,7 @@ def poe2_pob_hc_audit(
             top_nodes=top_nodes,
             death_recap=death_recap,
             client_log=client_log,
+            character_name=character_name,
             boss=boss,
             apply_dewater=apply_dewater,
             overcap_target=overcap_target,
@@ -527,16 +497,35 @@ def execute_pob_supports(
     exclude_lineage_conflicts: bool = False,
     top_n: int = 15,
     check_support: str | None = None,
+    check_only: bool = False,
     optimize: bool = False,
     sockets: int = 5,
     max_evals: int = 48,
+    swaps: list[str] | None = None,
 ) -> dict[str, Any]:
     svc = common.get_build_service()
     common.ensure_pob_slot_loaded(svc, slot=slot, require_existing=True)
+    if swaps is not None:
+        from poe2brain.pob.swaps import compare_support_swaps
+
+        if (
+            optimize
+            or replace_gem_slot
+            or replace_gem
+            or best_swap
+            or check_support
+            or check_only
+            or dewater
+            or group_index is not None
+        ):
+            raise ValueError("Use swaps alone on the main skill for clear and Pinnacle trials")
+        return compare_support_swaps(
+            svc, slot, swaps, max_tier=max_tier, include_lineage=include_lineage
+        )
     if optimize:
         from poe2brain.pob.optimization import execute_optimization
 
-        if replace_gem_slot or replace_gem or best_swap or check_support or dewater:
+        if replace_gem_slot or replace_gem or best_swap or check_support or check_only or dewater:
             raise ValueError("Use optimize separately from single-gem checks, swaps and dewater")
         if group_index is not None:
             skills = svc.bridge.call("get_build_summary", {"slot": slot})["skills"]
@@ -562,6 +551,7 @@ def execute_pob_supports(
         include_lineage=include_lineage,
         exclude_lineage_conflicts=exclude_lineage_conflicts,
         check_support=check_support,
+        check_only=check_only,
         top_n=top_n,
     )
     return report.model_dump(mode="json")
@@ -595,6 +585,8 @@ def execute_pob_what_if(
     add_mod_lines: Sequence[str] | str | None = None,
     remove_mod_substrings: Sequence[str] | str | None = None,
     set_quality: int | None = None,
+    main_skill_group: int | None = None,
+    main_active_skill: int | None = None,
     gem_edits: Sequence[GemEdit] | None = None,
     alloc_node_ids: Sequence[int] | None = None,
     dealloc_node_ids: Sequence[int] | None = None,
@@ -613,6 +605,7 @@ def execute_pob_what_if(
     preset_save: str | None = None,
     preset_apply: str | None = None,
     preset_list: bool = False,
+    candidates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from poe2brain.pob.what_if import combat_preset_diff, combat_presets, save_combat_preset
 
@@ -628,11 +621,18 @@ def execute_pob_what_if(
         set_config = combat_preset_diff(svc, slot, preset_apply) | common.parse_config_kv_pairs(
             set_config
         )
-    if optimize_goal is not None or solve_for is not None or target is not None:
+    if (
+        candidates is not None
+        or optimize_goal is not None
+        or solve_for is not None
+        or target is not None
+    ):
         from poe2brain.pob.what_if import execute_solve_for
 
         if (
             equip_items
+            or main_skill_group is not None
+            or main_active_skill is not None
             or gem_edits
             or edit_slot
             or add_mod_lines
@@ -649,6 +649,12 @@ def execute_pob_what_if(
             or apply
         ):
             raise ValueError("Use solve_for or optimize_goal separately from edits or scenarios")
+        if candidates is not None:
+            if any(v is not None for v in (solve_for, target, optimize_goal)):
+                raise ValueError("Use candidates separately from solve_for or optimize_goal")
+            from poe2brain.pob.what_if import compare_variants
+
+            return compare_variants(svc, candidates, slot=slot)
         if optimize_goal is not None:
             from poe2brain.pob.optimization import execute_optimization
 
@@ -674,9 +680,7 @@ def execute_pob_what_if(
             cand_p = Path(rhs_str).expanduser()
             if "\n" not in rhs_str and cand_p.is_file():
                 rhs_str = cand_p.read_text(encoding="utf-8")
-            resolved_equips[eq_s.strip()] = _normalize_pob2_item_text(
-                rhs_str.replace("\\n", "\n")
-            )
+            resolved_equips[eq_s.strip()] = _normalize_pob2_item_text(rhs_str.replace("\\n", "\n"))
 
     report = svc.what_if(
         slot=slot,
@@ -685,6 +689,8 @@ def execute_pob_what_if(
         add_mod_lines=common._coerce_str_list(add_mod_lines) or None,
         remove_mod_substrings=common._coerce_str_list(remove_mod_substrings) or None,
         set_quality=set_quality,
+        main_skill_group=main_skill_group,
+        main_active_skill=main_active_skill,
         gem_edits=gem_edits,
         alloc_node_ids=list(alloc_node_ids) if alloc_node_ids else None,
         dealloc_node_ids=list(dealloc_node_ids) if dealloc_node_ids else None,
@@ -703,7 +709,6 @@ def execute_pob_what_if(
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_pob_calc_breakdown(
     query: str = "FullDPS",
     slot: str = "main",
@@ -723,7 +728,6 @@ def poe2_pob_calc_breakdown(
     )
 
 
-@common._mcp_tool
 def poe2_pob_supports(
     slot: str = "main",
     group_index: int | None = None,
@@ -737,13 +741,16 @@ def poe2_pob_supports(
     top_n: int = 15,
     lang: BuildLanguage | None = None,
     check_support: str | None = None,
+    check_only: bool = False,
     optimize: bool = False,
     sockets: int = 5,
     max_evals: int = 48,
+    swaps: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Rank, diagnose or optimize support links."""
+    """Rank, check_only or test 1–2 Old=New swaps."""
     return common._safe_tool_call(
         lambda: execute_pob_supports(
+            swaps=swaps,
             optimize=optimize,
             sockets=sockets,
             max_evals=max_evals,
@@ -757,13 +764,13 @@ def poe2_pob_supports(
             include_lineage=include_lineage,
             exclude_lineage_conflicts=exclude_lineage_conflicts,
             check_support=check_support,
+            check_only=check_only,
             top_n=top_n,
         ),
         lang=lang,
     )
 
 
-@common._mcp_tool
 def poe2_pob_radius_jewels(
     jewel_name: str = "Controlled Metamorphosis",
     slot: str = "main",
@@ -783,7 +790,6 @@ def poe2_pob_radius_jewels(
     )
 
 
-@common._mcp_tool
 def poe2_pob_what_if(
     slot: str = "main",
     equip_items: dict[str, str] | list[str] | None = None,
@@ -802,6 +808,8 @@ def poe2_pob_what_if(
     apply: bool = False,
     solve_for: str | None = None,
     target: str | None = None,
+    main_skill_group: int | None = None,
+    main_active_skill: int | None = None,
     gem_edits: list[GemEdit] | None = None,
     optimize_goal: Literal["dps", "ehp"] | None = None,
     points: int = 4,
@@ -809,10 +817,12 @@ def poe2_pob_what_if(
     preset_save: str | None = None,
     preset_apply: str | None = None,
     preset_list: bool = False,
+    candidates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Preview edits. apply persists. Set solve_for with target or optimize_goal."""
     return common._safe_tool_call(
         lambda: execute_pob_what_if(
+            candidates=candidates,
             optimize_goal=optimize_goal,
             points=points,
             max_evals=max_evals,
@@ -825,6 +835,8 @@ def poe2_pob_what_if(
             add_mod_lines=add_mod_lines,
             remove_mod_substrings=remove_mod_substrings,
             set_quality=set_quality,
+            main_skill_group=main_skill_group,
+            main_active_skill=main_active_skill,
             gem_edits=gem_edits,
             alloc_node_ids=alloc_node_ids,
             dealloc_node_ids=dealloc_node_ids,
@@ -939,7 +951,6 @@ def execute_pob_import_character(
     }
 
 
-@common._mcp_tool
 def poe2_pob_import_local(
     name_or_path: str | None = None,
     builds_dir: str | None = None,
@@ -967,7 +978,6 @@ def poe2_pob_import_local(
     )
 
 
-@common._mcp_tool
 def poe2_pob_import_character(
     character_name: str | None = None,
     realm: str = "poe2",
@@ -994,6 +1004,15 @@ def poe2_pob_import_character(
     )
 
 
+def poe2_pob_notes(url: str, variant: int | None = None, comments: bool = True) -> dict[str, Any]:
+    """Read d2core guide notes and comments without PoB2."""
+    from poe2brain.pob.d2core import read_d2core_notes
+
+    return common._safe_tool_call(
+        lambda: read_d2core_notes(url, variant=variant, include_comments=comments)
+    )
+
+
 def execute_guide(
     action: str,
     name: str | None = None,
@@ -1016,12 +1035,12 @@ def execute_guide(
     return read_guide(action, name, revision=revision, diff=diff, out=out)
 
 
-@common._mcp_tool
 def poe2_pob_export(
     slot: str = "main",
     fmt: Literal[
         "code", "xml", "ggg_json", "ggg_build_pack", "leveling_order", "learning_html", "guide"
     ] = "code",
+    drop_weapon_set: int | None = None,
     guide_name: str | None = None,
     guide_action: Literal["save", "list", "show", "diff", "html"] | None = None,
     revision: int | None = None,
@@ -1030,7 +1049,7 @@ def poe2_pob_export(
     craft: dict[str, Any] | None = None,
     sync_to: str | None = None,
 ) -> dict[str, Any]:
-    """Export, sync or diff guide revisions."""
+    """Export, sync or diff guides."""
 
     def _run() -> dict[str, Any]:
         if sync_to is not None:
@@ -1050,7 +1069,9 @@ def poe2_pob_export(
                 notes=notes,
                 craft=craft,
             )
-        return execute_pob_export(common.get_build_service(), slot, fmt)
+        return execute_pob_export(
+            common.get_build_service(), slot, fmt, drop_weapon_set=drop_weapon_set
+        )
 
     return common._safe_tool_call(_run)
 
@@ -1081,7 +1102,6 @@ def execute_pob_fix_gaps(
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_pob_fix_gaps(
     slot: str = "main",
     target_ele_resist: float = 75.0,
@@ -1139,7 +1159,6 @@ def execute_pob_spirit(
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_pob_spirit(
     slot: str = "main",
     weapon_set: int | None = None,
@@ -1225,7 +1244,6 @@ def execute_pob_tree(
     ).model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_pob_tree(
     mode: TreeMode = "rank-wheels",
     slot: str = "main",
@@ -1242,7 +1260,7 @@ def poe2_pob_tree(
     min_life: int | None = None,
     cap_resists: bool = False,
 ) -> dict[str, Any]:
-    """Rank or route passives. Respec by CombinedDPS or TotalEHP."""
+    """Rank or route passives; respec by DPS/EHP."""
     return common._safe_tool_call(
         lambda: execute_pob_tree(
             mode=mode,
@@ -1284,7 +1302,6 @@ def execute_pob_ablate(
     ).model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_pob_ablate(
     slot: str = "main",
     kind: Literal["all", "node", "gem", "item", "config", "affix"] = "all",
@@ -1328,7 +1345,6 @@ def execute_pob_redo(*, slot: str = "main") -> dict[str, Any]:
     return res
 
 
-@common._mcp_tool
 def poe2_pob_undo(
     slot: str = "main",
     lang: BuildLanguage | None = None,
@@ -1347,7 +1363,6 @@ def poe2_pob_undo(
     return common._safe_tool_call(lambda: execute_pob_undo(slot=slot), lang=lang)
 
 
-@common._mcp_tool
 def poe2_pob_redo(
     slot: str = "main",
     lang: BuildLanguage | None = None,
@@ -1391,9 +1406,7 @@ def execute_pob_verify(
             cand_p = Path(rhs_str).expanduser()
             if "\n" not in rhs_str and cand_p.is_file():
                 rhs_str = cand_p.read_text(encoding="utf-8")
-            resolved_equips[eq_s.strip()] = _normalize_pob2_item_text(
-                rhs_str.replace("\\n", "\n")
-            )
+            resolved_equips[eq_s.strip()] = _normalize_pob2_item_text(rhs_str.replace("\\n", "\n"))
 
     if equip_slot:
         raw_single: str | None = None
@@ -1430,7 +1443,6 @@ def execute_pob_verify(
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_pob_verify(
     expect: Literal["up", "down", "flat"],
     metric: Literal["dps", "ehp"] = "dps",

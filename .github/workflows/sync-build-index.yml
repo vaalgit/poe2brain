@@ -53,22 +53,32 @@ jobs:
 
       - name: Run incremental build index sync & Pinnacle PoB2 audit
         env:
+          LEAGUE: ${{ inputs.league }}
           GGG_OAUTH_CLIENT_ID: ${{ secrets.GGG_OAUTH_CLIENT_ID }}
           GGG_OAUTH_CLIENT_SECRET: ${{ secrets.GGG_OAUTH_CLIENT_SECRET }}
         run: |
           ARGS=(
             --out-dir dist/build-index
+            --community-feed "scripts/curated_builds.json"
             --community-feed "https://poe2brain.clifan.com/api/ninja/submissions"
             --community-feed "https://cn.poe2brain.clifan.com/api/ninja/submissions"
-            --community-feed "data/curated_builds.json"
           )
-          if [ -n "${{ inputs.league }}" ]; then
-            ARGS+=(--league "${{ inputs.league }}")
+          if [ -n "$LEAGUE" ]; then
+            ARGS+=(--league "$LEAGUE")
           fi
           if [ "${{ inputs.force_reaudit }}" = "true" ]; then
             ARGS+=(--force-reaudit)
           fi
           uv run python scripts/sync_build_index.py "${ARGS[@]}"
+          uv run python -c '
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("dist/build-index/manifest.json").read_text())
+          if not any(s["league_slug"] == manifest["default_league_slug"] and
+                     s["mode"] == "sc_trade" and s["pob2_audited_count"] > 0
+                     for s in manifest["slices"]):
+              raise SystemExit("No audited current-league SC builds. Keeping the published index.")
+          '
 
       - name: Publish rolling build-index GitHub Release & CN GitCode Mirror
         env:

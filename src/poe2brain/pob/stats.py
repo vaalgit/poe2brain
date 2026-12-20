@@ -234,6 +234,7 @@ def _to_build_stats(
         iir_pct = 0.0
 
     unresolved_eq = [str(x) for x in ((skills or {}).get("unresolvedEquipment") or [])]
+    unresolved_sk = [str(x) for x in ((skills or {}).get("unresolvedSkills") or [])]
     unplaced_chakra = [str(x) for x in ((skills or {}).get("unplacedChakraRunes") or [])]
     filled_chakra = int((skills or {}).get("filledChakraSlots") or 0)
     empty_chakra = int((skills or {}).get("emptyChakraSlots") or 0)
@@ -243,6 +244,12 @@ def _to_build_stats(
         import_warnings.append(
             f"Planner slots without full PoB item text ({', '.join(unresolved_eq)}) were left "
             "empty; passives, skills, and valid equipment are loaded."
+        )
+    if unresolved_sk:
+        sk_list = ", ".join(unresolved_sk)
+        import_warnings.append(
+            f"Unrecognized skill/support gem(s) skipped during import ({sk_list}); "
+            "verify gem names/tiers via 'poe2 wiki search'."
         )
     if unplaced_chakra:
         import_warnings.append(

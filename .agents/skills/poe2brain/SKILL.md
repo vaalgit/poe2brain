@@ -1,26 +1,26 @@
 ---
 name: poe2brain
-description: PoE2 SQLite knowledge, headless PoB2 audits and solvers, trade2, crafting EV, Alva arbitrage, poe.ninja and loot filters.
+description: Ground PoE2 mechanics, PoB2 builds, trade, crafting, poe.ninja and loot filters in tool results.
 license: MIT
 ---
 
 # poe2brain
 
-Ground PoE2 1.0.0.2 answers in **61 MCP tools** (`poe2_*`) or **132 CLI commands** (`poe2 --help`). Use `--json` with wiki, campaign, pob, econ, trade, craft, ninja, filter, auth, sync and bootstrap. Never guess mechanics, odds, prices or DPS.
+Trade2 defaults to Instant Buyout Only (`status="securable"`) unless the user opts out.
 
-- Read `_runtime_notices`. If realm is unset, ask 国服 (`cn`) or 国际服 (`international`) and call `poe2_init`. Use `names_zh` for cn. For `patch_outdated` or `pob2_tree_lag`, relay `upgrade_command` and `mcp_reload_hint`.
-- PoB2 `868135ae` covers trap crafting, unique shield skills and Nightguard. Patches apply 1.0 rules for six charms and Umbral Well.
-- Check `poe2_explain_mechanic` (118 cards, 0 conflicts) for all keystones, Warband choices and Conquerors factions, castles and troops. Verify Forgemarks, Bloodmarks, Resistance Fluxes, Traps and Potent Liquid Contempt against synced text.
-- Read `defense_layers` from `poe2_pob_audit(full=True)` for Avoidance, Mitigation and Recovery. Pass pasted `Client.txt` and Death Recap text to `poe2_pob_hc_audit(client_log=..., death_recap=...)` for read-only session and death analysis.
-- Diagnose incompatible gems with `poe2_pob_supports(check_support="Rapid Attacks I")`. Export a self-contained interactive guide with `poe2_pob_export(fmt="learning_html")`.
-- Use `poe2_pob_tree` with Voronoi `class_region`, `reachable_within` and `path_to` (ID or exact name). Check Item Fit in `poe2_pob_eval_item` and Weapon Set 3 Spirit separately. Passive URLs retain `Lessons in War` choices. Keep missing values null.
-- Batch `poe2_search_knowledge(queries=[...])` or mechanic topics up to 12. Report `fetched_at` and `data_age_seconds`. Exalted=1.0, best `display_tier=1`. Stay out of game. No POESESSID, memory inspection or input automation.
+Start with `poe2_status`. Honor `_runtime_notices` and relay upgrade and reload hints. If the realm is unset, ask 国服 or 国际服, then call `knowledge` → `poe2_init` with `realm` set to `cn` or `international`. Use `names_zh` for cn and skip international markets.
 
-## Playbooks
+Search data, wiki or campaign with `poe2_search_knowledge`. Default to **Softcore Trade** unless HC/SSF is requested. For Day-0/pre-league starters, scan sleepers via `knowledge` → `poe2_scan_sleepers` (`poe2 wiki sleepers --json`). Audit builds with `poe2_pob_audit(source=...)` (never rank `sheet_dps_unreliable: true` by raw DPS alone), find builds with `poe2_ninja_search`, and curate Top 2–3 buys via `poe2_trade_link(curate=true, top_k=3)` (or `shopping_list=[...]`). For international buys, show Top 2–3 value picks (`item_name`, `seller_account`, all mod layers incl. `runeMods`/`enchantMods`/sockets/quality, price, rationale, account-pinned `buy_url` + `fallback_search_url`, verify before buying) via dual-pass (relay pass-2 warnings; never dump raw lists or invent picks when 0–1 match). For `cn` with `top_picks=[]`, rank copied items offline (`poe2_parse_item` / `poe2 trade import-text` / `poe2_plan_upgrades`) and note missing links. Keep missing values null. Stay out of game. No POESESSID, memory inspection or input automation.
 
-- [pob2-workflows.md](references/pob2-workflows.md) — Audits, tree, solvers and leveling
-- [trade-economy.md](references/trade-economy.md) — Trade, Alva, Tablets and Relics
-- [crafting-playbook.md](references/crafting-playbook.md) — Crafting EV and profit
-- [filters-and-ninja.md](references/filters-and-ninja.md) — poe.ninja and filters
+Use `poe2_module(action="list")`, then `action="describe", module="pob"`. Try `poe2_module(action="call", module="pob", tool="poe2_pob_stats", args={"slot":"main"})`. In `full`, use MCP `tools/list` and call tools directly. Read only the matching workflow.
 
-Install with `poe2 setup-skill`. [MIT skill](LICENSE), GPL-3.0-only core.
+| Module | When to read |
+|---|---|
+| [knowledge](references/knowledge.md) | Rules, gems, items, ladder, regex, tablets and relics |
+| [pob](references/pob.md) | Imports, defenses, tree, supports, comparisons and exports |
+| [trade](references/trade.md) | Pricing, farming, arbitrage and upgrades |
+| [crafting](references/crafting.md) | Odds, costs and next steps |
+| [ninja](references/ninja.md) | Snapshots and character imports |
+| [filter](references/filter.md) | Generate, restyle, validate or repair loot filters |
+
+Run `poe2 --help`. Use `--json` with wiki, campaign, pob, econ, trade, craft, ninja, filter, auth, sync and bootstrap.

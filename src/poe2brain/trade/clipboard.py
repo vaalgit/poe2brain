@@ -40,8 +40,8 @@ ITEM_CLASS_TO_CATEGORY: dict[str, tuple[str, str | None]] = {
     "Spears": ("Spear", "weapon.spear"),
     "Flails": ("Flail", "weapon.flail"),
     "Talismans": ("Talisman", "weapon.talisman"),
-    "Traps": ("Trap", "weapon"),
-    "TrapTool": ("Trap", "weapon"),
+    "Traps": ("Trap", "weapon.trap"),
+    "TrapTool": ("Trap", "weapon.trap"),
     "Fishing Rods": ("Fishing Rod", "weapon.rod"),
     "Life Flasks": ("Life Flask", "flask.life"),
     "Mana Flasks": ("Mana Flask", "flask.mana"),
@@ -156,6 +156,6 @@ def _split_sections(clipboard: str) -> list[list[str]]:
         if line == "--------":
             if sections[-1]:
                 sections.append([])
-        elif line:
+        elif line and line not in ("无法交易", "不可交易", "無法交易"):
             sections[-1].append(line)
     return [s for s in sections if s]

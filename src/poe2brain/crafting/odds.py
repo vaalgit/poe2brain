@@ -294,6 +294,7 @@ def execute_craft_odds(
     lever: str | None = None,
     target: list[str] | str | None = None,
     omen: list[str] | str | None = None,
+    compare_omens: bool = False,
     block: list[str] | str | None = None,
     side_split: bool = False,
     simulate: int | None = None,
@@ -342,6 +343,25 @@ def execute_craft_odds(
     eval_state = state.clone()
     if blocked_fams:
         eval_state.extra_blocked_families = eval_state.extra_blocked_families | blocked_fams
+
+    if compare_omens:
+        from poe2brain.crafting.decision import compare_omen_costs
+
+        if not lv_entry or omens or simulate or blocks:
+            raise ValueError("Choose a lever without explicit omens, simulation or blocks")
+        if state.base.id != base_entry.id:
+            raise ValueError("Use the same base as the pasted item")
+        if not targets and lv_entry.forced_mods:
+            forced = engine._lookup_forced_mod_entry(base_entry, lv_entry)
+            if forced:
+                targets = [forced.mod_id]
+        if len(targets) != 1:
+            raise ValueError("Choose one target for the omen comparison")
+        comparison = compare_omen_costs(
+            planner, state, lv_entry, targets[0], prices, synthetic=not item_text,
+            side_split=side_split, protect_existing=protect_existing_targets,
+        )
+        return {**comparison, "league": quote_league, **pricing}
 
     if not targets:
         if lv_entry is not None and lv_entry.forced_mods:

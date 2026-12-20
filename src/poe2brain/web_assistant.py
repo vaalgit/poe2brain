@@ -28,6 +28,7 @@ from poe2brain.web_workbench import Code, Text
 
 # The provider has no authority to import files, modify slots/settings or install filters.
 _EXCLUDED = {
+    "poe2_module",
     "poe2_init",
     "poe2_status",
     "poe2_filter_presets",

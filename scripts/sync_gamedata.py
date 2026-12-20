@@ -110,6 +110,12 @@ from gamedata.filter_1_0_parsers import (  # noqa: E402
     load_filter_1_0_manifest,
 )
 from gamedata.pob_parsers import (  # noqa: E402
+    build_gem_granted_effect_rows as build_gem_granted_effect_rows,
+)
+from gamedata.pob_parsers import (  # noqa: E402
+    merge_gem_pob_quality_stats as merge_gem_pob_quality_stats,
+)
+from gamedata.pob_parsers import (  # noqa: E402
     parse_pob_anoints as parse_pob_anoints,
 )
 from gamedata.pob_parsers import (  # noqa: E402
@@ -126,6 +132,9 @@ from gamedata.pob_parsers import (  # noqa: E402
 )
 from gamedata.pob_parsers import (  # noqa: E402
     parse_pob_quest_rewards as parse_pob_quest_rewards,
+)
+from gamedata.pob_parsers import (  # noqa: E402
+    parse_pob_skill_effect_types as parse_pob_skill_effect_types,
 )
 from gamedata.pob_parsers import (  # noqa: E402
     parse_pob_skill_mechanics as parse_pob_skill_mechanics,
@@ -145,7 +154,18 @@ from gamedata.pob_parsers import (  # noqa: E402
 from gamedata.pob_parsers import (  # noqa: E402
     parse_verisium_crafts as parse_verisium_crafts,
 )
-from gamedata.schema import init_schema  # noqa: E402
+from gamedata.poe2db_overlays import (  # noqa: E402
+    SPECTRES_OVERLAY,
+    UNIQUE_MODS_OVERLAY,
+    apply_spectres_overlay,
+    apply_unique_mods_overlay,
+    blank_live_unique_names,
+    build_spectres_overlay,
+    build_unique_mods_overlay,
+    load_overlay,
+    write_overlay,
+)
+from gamedata.schema import ensure_rpn_support_tables, init_schema  # noqa: E402
 from gamedata.tree_lua_compiler import (  # noqa: E402
     TREE_1_0_LUA_GZ_FILENAME,
     compile_ggg_1_0_tree_lua_gz,
@@ -188,11 +208,14 @@ def _maybe_refresh_tree_1_0_lua_gz(
 
 
 def _refresh_unique_rolls(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
-    """Apply verified 1.0 rolls to both the item inspector and full-text search."""
+    """Apply verified 1.0 rolls and additive patch-delta mods to uniques and full-text search."""
+    from poe2brain.knowledge.patch_deltas import load_1_0_deltas, merge_unique_1_0_delta_mods
+
     path = bundled_dir / "patch_1_0_deltas.json"
     if not path.is_file():
         return
-    for name, mods in json.loads(path.read_text(encoding="utf-8")).get("unique_rolls", {}).items():
+    unique_rolls = json.loads(path.read_text(encoding="utf-8")).get("unique_rolls", {})
+    for name, mods in unique_rolls.items():
         cur.execute(
             "UPDATE uniques SET explicits_json = ?, implicits_json = COALESCE(?, implicits_json) "
             "WHERE name = ?",
@@ -216,6 +239,264 @@ def _refresh_unique_rolls(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
                 (body, uid),
             )
 
+    unique_roll_keys = {k.strip().lower() for k in unique_rolls}
+    for delta in load_1_0_deltas(deltas_path=path):
+        if (
+            delta.entity_type != "unique"
+            or delta.change_type == "removed"
+            or delta.renamed_from
+            or delta.name.strip().lower() in unique_roll_keys
+        ):
+            continue
+        rows = cur.execute(
+            "SELECT id, name, base_type, slot_category, implicits_json, explicits_json, "
+            "drop_source FROM uniques WHERE lower(name) = lower(?)",
+            (delta.name,),
+        ).fetchall()
+        for uid, uname, base, category, implicits_raw, explicits_raw, source in rows:
+            prev_exp = json.loads(explicits_raw or "[]")
+            merged_exp = merge_unique_1_0_delta_mods(
+                uname,
+                prev_exp,
+                delta=delta,
+                unique_rolls=unique_rolls,
+            )
+            if merged_exp != prev_exp:
+                cur.execute(
+                    "UPDATE uniques SET explicits_json = ? WHERE id = ?",
+                    (json.dumps(merged_exp, ensure_ascii=False), uid),
+                )
+                body = _unique_body(
+                    uname, base, category, json.loads(implicits_raw or "[]"), merged_exp, source
+                )
+                cur.execute(
+                    "UPDATE knowledge_fts SET body = ? WHERE doc_type = 'unique' AND doc_id = ?",
+                    (body, uid),
+                )
+
+
+def _apply_patch_overrides(cur: sqlite3.Cursor, bundled_dir: Path, *, direct: bool) -> None:
+    """Apply published changes after importing the client and PoB2 tables they supersede."""
+    path = bundled_dir / "patch_1_0_deltas.json"
+    if not path.is_file():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for name, quality in data.get("gem_quality", {}).items():
+        cur.execute(
+            "UPDATE gems SET quality_stats_json = ? WHERE name = ?",
+            (json.dumps(quality, ensure_ascii=False), name),
+        )
+    for name, weights in data.get("gem_requirement_weights", {}).items():
+        cur.execute(
+            "UPDATE gems SET req_weights_json = ? WHERE name = ?", (json.dumps(weights), name)
+        )
+    for name, additions in data.get("skill_type_additions", {}).items():
+        for table in ("skill_mechanics", "skill_effect_types"):
+            rows = cur.execute(
+                f"SELECT skill_id, skill_types_json FROM {table} WHERE name = ?", (name,)
+            ).fetchall()
+            for skill_id, raw in rows:
+                types = list(dict.fromkeys([*json.loads(raw), *additions]))
+                cur.execute(
+                    f"UPDATE {table} SET skill_types_json = ? WHERE skill_id = ?",
+                    (json.dumps(types), skill_id),
+                )
+
+    if direct:
+        # Item skills can predate their PoB2 entry. Match the client's exact effect ID
+        # and use the client gem ID for both lookup keys until PoB2 supplies an alias.
+        for name in data.get("item_granted_skills", []):
+            cur.execute(
+                "INSERT OR IGNORE INTO skill_effect_types "
+                "(skill_id, name, skill_types_json, from_item) "
+                "SELECT skill_id, name, skill_types_json, 1 FROM skill_mechanics WHERE name = ?",
+                (name,),
+            )
+            cur.execute(
+                "INSERT INTO gem_granted_effects "
+                "(gem_id, pob_gem_id, gem_name, effect_order, skill_id, is_live_poe2) "
+                "SELECT g.id, g.id, g.name, 0, s.skill_id, g.is_live_poe2 "
+                "FROM gems g JOIN skill_effect_types s ON s.name = g.name "
+                "JOIN json_each(g.alias_ids_json) a ON a.value = s.skill_id "
+                "WHERE g.name = ? AND NOT EXISTS "
+                "(SELECT 1 FROM gem_granted_effects e WHERE e.gem_id = g.id)",
+                (name,),
+            )
+        for name, replacements in data.get("atlas_stat_replacements", {}).items():
+            rows = cur.execute(
+                "SELECT node_id, stats_json FROM atlas_nodes WHERE name = ?", (name,)
+            ).fetchall()
+            for node_id, raw in rows:
+                stats = [replacements.get(line, line) for line in json.loads(raw)]
+                cur.execute(
+                    "UPDATE atlas_nodes SET stats_json = ? WHERE node_id = ?",
+                    (json.dumps(stats, ensure_ascii=False), node_id),
+                )
+
+    # Keep stable lever IDs for saved crafts and previous-name lookups.
+    renames = cur.execute(
+        "SELECT renamed_from, name FROM patch_1_0_deltas "
+        "WHERE entity_type = 'augment' AND renamed_from IS NOT NULL "
+        "AND (renamed_from IN (SELECT name FROM crafting_levers) "
+        "OR name IN (SELECT name FROM crafting_levers))"
+    ).fetchall()
+    for old, new in renames:
+        cur.execute("UPDATE crafting_levers SET name = ? WHERE name = ?", (new, old))
+        cur.execute(
+            "UPDATE base_items SET name = ? WHERE name = ? AND item_class = 'Stackable Currency'",
+            (new, old),
+        )
+        cur.execute(
+            "UPDATE knowledge_fts SET title = ?, body = replace(body, ?, ?) "
+            "WHERE title = ? AND doc_type IN ('base_item', 'crafting_lever')",
+            (new, old, new, old),
+        )
+        cur.execute(
+            "UPDATE knowledge_cjk_fts SET title = ? WHERE title = ? "
+            "AND doc_type IN ('base_item', 'crafting_lever')",
+            (new, old),
+        )
+        for table in ("entity_names", "zh_build_names"):
+            cur.execute(
+                f"UPDATE OR REPLACE {table} SET en_name = ? WHERE en_name = ? "
+                "AND category IN ('base_item', 'currency')",
+                (new, old),
+            )
+        if direct:
+            cur.execute(
+                "UPDATE entity_names_i18n SET en = ? WHERE en = ? "
+                "AND id IN (SELECT id FROM base_items WHERE name = ?)",
+                (new, old, new),
+            )
+
+
+def _quality_stat_key(entry: str) -> str:
+    clean = str(entry).strip().lower()
+    for sep in (":", "@"):
+        if sep in clean:
+            return clean.split(sep, 1)[0].strip()
+    return " ".join(clean.split())
+
+
+def _is_raw_stat_id_entry(entry: str) -> bool:
+    head = str(entry).split(":", 1)[0].split("@", 1)[0].strip()
+    return bool(head) and ("_" in head or "+%" in head or "-%" in head) and " " not in head
+
+
+def _merge_quality_stat_lists(
+    cur_list: list[str],
+    full_pob_list: list[str],
+    primary_pob_list: list[str] | None = None,
+) -> list[str]:
+    if not cur_list:
+        return list(full_pob_list)
+    if not full_pob_list:
+        return list(cur_list)
+    out = list(cur_list)
+    seen_keys = {_quality_stat_key(x) for x in out}
+    cur_all_raw = all(_is_raw_stat_id_entry(x) for x in cur_list)
+    primary_keys = (
+        {_quality_stat_key(x) for x in primary_pob_list}
+        if (primary_pob_list is not None and not cur_all_raw)
+        else set()
+    )
+    for item in full_pob_list:
+        k = _quality_stat_key(item)
+        if not k or k in seen_keys or k in primary_keys:
+            continue
+        seen_keys.add(k)
+        out.append(item)
+    return out
+
+
+def _direct_gem_fts_body(
+    gname: str,
+    gkind: str,
+    tags: list[str],
+    description: str | None,
+    alt_quality_stats: list[str],
+) -> str:
+    tags_str = ",".join(str(t) for t in tags)
+    tail = " ".join(x for x in (str(description or "").strip(), " ".join(alt_quality_stats)) if x)
+    if tail:
+        return f"{gname} ({gkind}, tags={tags_str}): {tail}"
+    return f"{gname} ({gkind}, tags={tags_str}):"
+
+
+def _refresh_direct_gem_quality_stats(cur: sqlite3.Cursor, pob_data_dir: Path | None) -> None:
+    """Backfill gem quality & alt-quality stats (including `additionalGrantedEffectId*`) on DB."""
+    by_name_kind: dict[tuple[str, bool], list[dict[str, object]]] = {}
+    pob_skills: dict[str, dict[str, object]] = {}
+    if pob_data_dir is not None and (pob_data_dir / "Gems.lua").is_file():
+        pob_gems = parse_pob_gems(pob_data_dir / "Gems.lua")
+        pob_skills = parse_pob_skills(pob_data_dir / "Skills")
+        for _mid, pg in pob_gems.items():
+            is_sup = "support" in str(pg.get("gem_type") or "").lower()
+            by_name_kind.setdefault((str(pg["name"]).lower(), is_sup), []).append(pg)
+
+    rows = cur.execute(
+        "SELECT id, name, gem_kind, tags_json, description, "
+        "quality_stats_json, alt_quality_stats_json "
+        "FROM gems WHERE is_live_poe2 = 1"
+    ).fetchall()
+    for gid, gname, gkind, tags_raw, gdesc, q_raw, aq_raw in rows:
+        q_cur = [x for x in json.loads(q_raw or "[]") if "dummy_stat_display_nothing" not in str(x)]
+        aq_cur = [
+            x for x in json.loads(aq_raw or "[]") if "dummy_stat_display_nothing" not in str(x)
+        ]
+        is_sup = str(gkind) in ("support", "lineage_support")
+        pg_cands = by_name_kind.get((str(gname).lower(), is_sup)) or []
+        q_pob: list[str] = []
+        aq_pob: list[str] = []
+        q_prim: list[str] = []
+        aq_prim: list[str] = []
+        if pg_cands and pob_skills:
+            for pg in pg_cands:
+                qs, aqs = merge_gem_pob_quality_stats(pg, pob_skills, is_support=is_sup)
+                for item in qs:
+                    if item not in q_pob:
+                        q_pob.append(item)
+                for item in aqs:
+                    if item not in aq_pob:
+                        aq_pob.append(item)
+                prim_pg = {**pg, "additional_granted_effect_ids": []}
+                pqs, paqs = merge_gem_pob_quality_stats(prim_pg, pob_skills, is_support=is_sup)
+                for item in pqs:
+                    if item not in q_prim:
+                        q_prim.append(item)
+                for item in paqs:
+                    if item not in aq_prim:
+                        aq_prim.append(item)
+
+        new_q = _merge_quality_stat_lists(q_cur, q_pob, q_prim)
+        new_aq = _merge_quality_stat_lists(aq_cur, aq_pob, aq_prim)
+        if new_q != json.loads(q_raw or "[]") or new_aq != json.loads(aq_raw or "[]"):
+            cur.execute(
+                "UPDATE gems SET quality_stats_json = ?, alt_quality_stats_json = ? WHERE id = ?",
+                (
+                    json.dumps(new_q, ensure_ascii=False),
+                    json.dumps(new_aq, ensure_ascii=False),
+                    gid,
+                ),
+            )
+
+        expected_body = _direct_gem_fts_body(
+            str(gname),
+            str(gkind),
+            [str(t) for t in json.loads(tags_raw or "[]")],
+            str(gdesc) if gdesc is not None else None,
+            new_aq,
+        )
+        fts_row = cur.execute(
+            "SELECT body FROM knowledge_fts WHERE doc_type = 'gem' AND doc_id = ?",
+            (gid,),
+        ).fetchone()
+        if fts_row is not None and str(fts_row[0] or "") != expected_body:
+            cur.execute(
+                "UPDATE knowledge_fts SET body = ? WHERE doc_type = 'gem' AND doc_id = ?",
+                (expected_body, gid),
+            )
+
 
 def _unique_body(
     name: str,
@@ -227,6 +508,55 @@ def _unique_body(
 ) -> str:
     suffix = f" | Source: {source}" if source else ""
     return f"{name} ({base}, {category}): {'; '.join(implicits)} | {'; '.join(explicits)}{suffix}"
+
+
+def _apply_poe2db_overlays(
+    cur: sqlite3.Cursor, bundled_dir: Path, zh_by_en_lower: dict[str, set[str]]
+) -> dict[str, str]:
+    """Apply tracked PoE2DB 1.0 overlays (blank live uniques, Act 5 spectres) offline."""
+    uniques_applied = apply_unique_mods_overlay(
+        cur, load_overlay(bundled_dir, UNIQUE_MODS_OVERLAY), _unique_body
+    )
+    spectres_overlay = load_overlay(bundled_dir, SPECTRES_OVERLAY)
+    apply_spectres_overlay(cur, spectres_overlay, zh_by_en_lower)
+    return {
+        "unique_mods_overlay_count": str(uniques_applied),
+        "uniques_blank_live_count": str(len(blank_live_unique_names(cur))),
+        "spectres_act5_overlay_count": str(len((spectres_overlay or {}).get("spectres", {}))),
+        "spectres_count": str(cur.execute("SELECT COUNT(*) FROM spectres").fetchone()[0]),
+    }
+
+
+def refresh_poe2db_overlays(bundled_dir: Path) -> None:
+    """Re-fetch verbatim PoE2DB pages and rewrite the tracked overlay JSON files.
+
+    Unique names and the campaign act map come from the tracked bundled `poe2.sqlite`
+    (the 1.0 client database), never from `--out`, which may be new or RePoE-built.
+    """
+    from contextlib import closing
+
+    previous = load_overlay(bundled_dir, UNIQUE_MODS_OVERLAY)
+    with closing(sqlite3.connect(bundled_dir / "poe2.sqlite")) as conn:
+        cur = conn.cursor()
+        names = set(blank_live_unique_names(cur)) | set((previous or {}).get("uniques", {}))
+        has_areas = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'campaign_areas'"
+        ).fetchone()
+        act_by_area = (
+            {str(n): int(a) for n, a in cur.execute("SELECT name, act FROM campaign_areas")}
+            if has_areas
+            else {}
+        )
+    write_overlay(
+        bundled_dir,
+        UNIQUE_MODS_OVERLAY,
+        build_unique_mods_overlay(names, previous=previous),
+    )
+    act5 = [n for n, a in act_by_area.items() if a == 5]
+    if not act5:
+        print("No Act 5 campaign_areas in bundled DB; kept spectre overlay.", file=sys.stderr)
+        return
+    write_overlay(bundled_dir, SPECTRES_OVERLAY, build_spectres_overlay(act5, act_by_area))
 
 
 def build_database(
@@ -299,8 +629,7 @@ def build_database(
 
         skill_mech_rows = parse_pob_skill_mechanics(pob_data_dir / "Skills")
         cur.executemany(
-            "INSERT OR REPLACE INTO skill_mechanics VALUES "
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO skill_mechanics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             skill_mech_rows,
         )
 
@@ -320,9 +649,7 @@ def build_database(
             ee2_gem_entries=ee2_gem_entries,
             stats_out=gem_stats,
         )
-        existing_live_gem_names = {
-            str(r[1]).strip().lower() for r in gem_rows if int(r[17]) == 1
-        }
+        existing_live_gem_names = {str(r[1]).strip().lower() for r in gem_rows if int(r[17]) == 1}
         existing_skill_mech_names = {str(r[1]).strip().lower() for r in skill_mech_rows}
         conq_gem_rows, conq_mech_rows, conq_gem_fts = build_conquerors_gem_rows(
             conquerors_preview,
@@ -486,9 +813,7 @@ def build_database(
             "INSERT OR REPLACE INTO entity_names VALUES (?, ?, ?, ?)", entity_alias_rows
         )
         if ee2_aliases:
-            cur.executemany(
-                "INSERT OR REPLACE INTO entity_names VALUES (?, ?, ?, ?)", ee2_aliases
-            )
+            cur.executemany("INSERT OR REPLACE INTO entity_names VALUES (?, ?, ?, ?)", ee2_aliases)
         cur.executemany("INSERT OR REPLACE INTO zh_item_modifiers VALUES (?, ?)", zh_mod_rows)
 
         (
@@ -511,14 +836,13 @@ def build_database(
         )
         if passive_class_rows:
             cur.executemany(
-                "INSERT OR REPLACE INTO passive_tree_classes VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO passive_tree_classes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 passive_class_rows,
             )
         if passive_node_rows:
             cur.executemany(
                 "INSERT OR REPLACE INTO passive_nodes VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 passive_node_rows,
             )
         fts_rows.extend(passive_fts_rows)
@@ -534,8 +858,7 @@ def build_database(
         )
         if delta_rows:
             cur.executemany(
-                "INSERT OR REPLACE INTO patch_1_0_deltas VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO patch_1_0_deltas VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 delta_rows,
             )
         fts_rows.extend(delta_fts_rows)
@@ -577,24 +900,22 @@ def build_database(
             )
 
         quest_rows = parse_pob_quest_rewards(pob_data_dir / "QuestRewards.lua")
+        bundled_db = bundled_dir / "poe2.sqlite"
+        if _is_direct_datc64_db(bundled_db):
+            from contextlib import closing
+
+            with closing(sqlite3.connect(bundled_db)) as source:
+                quest_rows = [row for row in quest_rows if row[1] <= 4]
+                quest_rows.extend(_campaign_rewards(source.cursor()))
         cur.executemany(
             "INSERT OR REPLACE INTO quest_rewards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             quest_rows,
         )
-        for q_row in quest_rows:
-            qk, _act_i, act_lbl, area, alvl, qsrc, rkind, st_txt, _opts_j, _qp = q_row
-            fts_rows.append(
-                (
-                    "quest_reward",
-                    qk,
-                    f"{act_lbl}: {area} ({qsrc})",
-                    "campaign",
-                    f"Permanent campaign quest reward ({rkind}, area lv {alvl}): {st_txt}",
-                )
-            )
+        fts_rows.extend(_quest_fts(quest_rows))
 
         cur.executemany("INSERT INTO knowledge_fts VALUES (?, ?, ?, ?, ?)", fts_rows)
         _refresh_unique_rolls(cur, bundled_dir)
+        overlay_meta = _apply_poe2db_overlays(cur, bundled_dir, zh_by_en_lower)
         cjk_fts_rows: list[tuple[str, str, str, str, str]] = []
         for dt, did, title, cat, _body in fts_rows:
             if dt == "mod_tier":
@@ -604,10 +925,16 @@ def build_database(
                 zh_terms.update(delta_cjk_by_id[did])
             cjk_fts_rows.append((dt, did, title, " ".join(sorted(zh_terms)), cat))
         cur.executemany("INSERT INTO knowledge_cjk_fts VALUES (?, ?, ?, ?, ?)", cjk_fts_rows)
+        _enforce_removed_gems_inactive(cur)
+        target_patch = os.environ.get("POE2BRAIN_PATCH", "").strip() or SYNC_PATCH
+        eff_cnt, ge_cnt = _refresh_skill_support_rpn_tables(
+            cur, pob_data_dir, target_patch=target_patch
+        )
+        if target_patch.startswith("1.0"):
+            _apply_patch_overrides(cur, bundled_dir, direct=False)
 
         zh_build_names_cnt = int(cur.execute("SELECT COUNT(*) FROM zh_build_names").fetchone()[0])
         entity_names_cnt = int(cur.execute("SELECT COUNT(*) FROM entity_names").fetchone()[0])
-        target_patch = os.environ.get("POE2BRAIN_PATCH", "").strip() or SYNC_PATCH
         counts = {
             "patch": target_patch,
             "client_version": "4.5.4.3",
@@ -629,6 +956,8 @@ def build_database(
             "crafting_levers_count": str(len(lever_rows)),
             "runeforge_recipes_count": str(len(rf_rows)),
             "skill_mechanics_count": str(len(skill_mech_rows)),
+            "skill_effect_types_count": str(eff_cnt),
+            "gem_granted_effects_count": str(ge_cnt),
             "passive_tree_classes_count": str(len(passive_class_rows)),
             "passive_nodes_count": str(len(passive_node_rows)),
             "anoints_count": str(len(anoint_rows)),
@@ -655,6 +984,10 @@ def build_database(
             "zh_item_modifiers_count": str(len(zh_mod_rows)),
             "fts_docs_count": str(len(fts_rows)),
         }
+        counts.update(overlay_meta)
+        counts["fts_docs_count"] = str(
+            cur.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0]
+        )
         if tree_1_0_lua_gz_stats is not None:
             counts["tree_1_0_lua_gz_nodes"] = str(tree_1_0_lua_gz_stats["nodes"])
             counts["tree_1_0_lua_gz_bytes"] = str(tree_1_0_lua_gz_stats["gz_bytes"])
@@ -725,12 +1058,250 @@ def _is_direct_datc64_db(db_path: Path) -> bool:
         return False
     try:
         with sqlite3.connect(db_path) as conn:
-            row = conn.execute(
-                "SELECT value FROM meta WHERE key = 'source_pipeline'"
-            ).fetchone()
+            row = conn.execute("SELECT value FROM meta WHERE key = 'source_pipeline'").fetchone()
             return bool(row and row[0] == "direct-datc64")
     except sqlite3.Error:
         return False
+
+
+def _refresh_passive_unlock_constraints(
+    cur: sqlite3.Cursor,
+    bundled_dir: Path,
+    pob_data_dir: Path | None,
+) -> int:
+    """Ensure passive_nodes.unlock_constraint_json exists and is populated from 1.0 tree data.
+
+    Follows the repository 1.0-first / 0_5-fallback precedence (`tree_parsers.py:170-173`):
+    1. Installed PoB2 `TreeData/<ver>` when `ver >= 1_0`.
+    2. Bundled 1.0 tree (`tree_1_0.lua.gz` or standalone 1.0 tree JSON in `bundled_dir`).
+    3. Fallback to earlier installed PoB2 `TreeData/<ver>` (e.g. `0_5`) if no 1.0 source exists.
+
+    Never blanket-resets stored `unlock_constraint_json` values, preserving existing constraints
+    for nodes absent from the selected tree source.
+    """
+    cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(passive_nodes)").fetchall()}
+    if "unlock_constraint_json" not in cols:
+        cur.execute(
+            "ALTER TABLE passive_nodes ADD COLUMN unlock_constraint_json TEXT NOT NULL DEFAULT '{}'"
+        )
+    from gamedata.tree_parsers import (
+        _extract_unlock_constraint,
+        find_cached_standalone_tree_json,
+        load_tree_payload,
+    )
+
+    tree_path: Path | None = None
+    pob_fallback: Path | None = None
+    if pob_data_dir is not None:
+        pob_ver_tuple, _, candidate = discover_pob2_tree_data(pob_data_dir)
+        if candidate is not None and candidate.is_file():
+            if pob_ver_tuple is not None and pob_ver_tuple >= (1, 0):
+                tree_path = candidate
+            else:
+                pob_fallback = candidate
+    if tree_path is None:
+        bundled_gz = bundled_dir / TREE_1_0_LUA_GZ_FILENAME
+        if bundled_gz.is_file():
+            tree_path = bundled_gz
+        else:
+            bundled_json = find_cached_standalone_tree_json(None, bundled_dir=bundled_dir)
+            if bundled_json is not None and bundled_json.is_file():
+                tree_path = bundled_json
+    if tree_path is None:
+        tree_path = pob_fallback
+    if tree_path is None:
+        return 0
+
+    payload = load_tree_payload(tree_path)
+    raw_nodes = payload.get("nodes") if isinstance(payload, dict) else None
+    if not isinstance(raw_nodes, dict):
+        return 0
+    updates: list[tuple[str, str]] = []
+    for raw_id, nd in raw_nodes.items():
+        if not isinstance(nd, dict):
+            continue
+        uc = _extract_unlock_constraint(nd)
+        if uc:
+            nid = str(nd.get("skill") or raw_id).strip()
+            if nid:
+                updates.append((json.dumps(uc, ensure_ascii=False), nid))
+    if updates:
+        cur.executemany(
+            "UPDATE passive_nodes SET unlock_constraint_json = ? WHERE node_id = ?",
+            updates,
+        )
+    return len(updates)
+
+
+def _enforce_removed_gems_inactive(cur: sqlite3.Cursor) -> int:
+    """Deterministically mark 1.0-removed and Tier-0 legacy supports non-live without deleting rows.
+
+    Preserves every row in `gems` for 100% legacy build import compatibility (`guide_importers.py`),
+    while pruning non-live gem entries from FTS tables so default wiki search never recommends them.
+    """
+    cur.execute(
+        """
+        UPDATE gems
+        SET is_live_poe2 = 0
+        WHERE is_live_poe2 = 1
+          AND (
+              lower(name) IN (
+                  SELECT lower(name)
+                  FROM patch_1_0_deltas
+                  WHERE change_type = 'removed'
+                    AND entity_type IN ('gem', 'skill_gem', 'support_gem')
+              )
+              OR (
+                  gem_kind = 'support'
+                  AND support_tier = 0
+                  AND lower(tags_json) NOT LIKE '%lineage%'
+                  AND lower(tags_json) NOT LIKE '%kalguur%'
+                  AND lower(id) NOT LIKE '%kalguur%'
+                  AND lower(name) NOT LIKE '%kalguur%'
+              )
+          )
+        """
+    )
+    deactivated = max(0, cur.rowcount)
+    cur.execute(
+        """
+        UPDATE base_items
+        SET is_live_poe2 = 0
+        WHERE is_live_poe2 = 1
+          AND item_class LIKE '%Gem'
+          AND (
+              id IN (SELECT id FROM gems WHERE is_live_poe2 = 0)
+              OR lower(name) IN (
+                  SELECT lower(name)
+                  FROM patch_1_0_deltas
+                  WHERE change_type = 'removed'
+                    AND entity_type IN ('gem', 'skill_gem', 'support_gem')
+              )
+          )
+        """
+    )
+    cur.execute(
+        """
+        DELETE FROM knowledge_fts
+        WHERE (doc_type = 'gem' AND doc_id IN (SELECT id FROM gems WHERE is_live_poe2 = 0))
+           OR (
+               doc_type = 'base_item'
+               AND doc_id IN (SELECT id FROM base_items WHERE is_live_poe2 = 0)
+           )
+        """
+    )
+    cur.execute(
+        """
+        DELETE FROM knowledge_cjk_fts
+        WHERE (doc_type = 'gem' AND doc_id IN (SELECT id FROM gems WHERE is_live_poe2 = 0))
+           OR (
+               doc_type = 'base_item'
+               AND doc_id IN (SELECT id FROM base_items WHERE is_live_poe2 = 0)
+           )
+        """
+    )
+    return deactivated
+
+
+def _refresh_skill_support_rpn_tables(
+    cur: sqlite3.Cursor,
+    pob_data_dir: Path | None,
+    *,
+    target_patch: str = SYNC_PATCH,
+) -> tuple[int, int]:
+    """Populate `skill_effect_types` and `gem_granted_effects` from PoB2 Lua data.
+
+    When PoB2 Lua inputs are absent, preserves any existing synced rows and returns their
+    retained counts so `meta` is never overwritten with false zeroes.
+    """
+    ensure_rpn_support_tables(cur)
+    if pob_data_dir is None or not (pob_data_dir / "Gems.lua").is_file():
+        return (
+            int(cur.execute("SELECT COUNT(*) FROM skill_effect_types").fetchone()[0]),
+            int(cur.execute("SELECT COUNT(*) FROM gem_granted_effects").fetchone()[0]),
+        )
+    skills_dir = pob_data_dir / "Skills"
+    if not skills_dir.is_dir():
+        return (
+            int(cur.execute("SELECT COUNT(*) FROM skill_effect_types").fetchone()[0]),
+            int(cur.execute("SELECT COUNT(*) FROM gem_granted_effects").fetchone()[0]),
+        )
+
+    effect_rows = parse_pob_skill_effect_types(skills_dir)
+    pob_gems = parse_pob_gems(pob_data_dir / "Gems.lua")
+    sqlite_gems = cur.execute(
+        "SELECT id, name, gem_kind, support_tier, is_live_poe2, alias_ids_json FROM gems"
+    ).fetchall()
+    ge_rows = build_gem_granted_effect_rows(pob_gems, effect_rows, sqlite_gems)
+
+    removed_low: set[str] = set()
+    if str(target_patch).strip().startswith("1.0"):
+        from poe2brain.pob.audit_patch_rules import _POB2_1_0_REMOVED_SUPPORTS
+
+        removed_low.update(name.strip().lower() for name in _POB2_1_0_REMOVED_SUPPORTS)
+        for (rem_name,) in cur.execute(
+            "SELECT name FROM patch_1_0_deltas "
+            "WHERE change_type = 'removed' AND entity_type IN ('gem', 'skill_gem', 'support_gem')"
+        ).fetchall():
+            if rem_name:
+                removed_low.add(str(rem_name).strip().lower())
+    filtered_ge_rows: list[tuple] = []
+    for row in ge_rows:
+        gem_name_low = str(row[2]).strip().lower()
+        if removed_low and gem_name_low in removed_low and row[10] == 1:
+            row = (*row[:10], 0)
+        filtered_ge_rows.append(row)
+
+    cur.execute("DELETE FROM skill_effect_types")
+    cur.executemany(
+        "INSERT INTO skill_effect_types VALUES "
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        effect_rows,
+    )
+    cur.execute("DELETE FROM gem_granted_effects")
+    cur.executemany(
+        "INSERT INTO gem_granted_effects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        filtered_ge_rows,
+    )
+    return (len(effect_rows), len(filtered_ge_rows))
+
+
+def _quest_fts(rows: list[tuple]) -> list[tuple]:
+    return [
+        (
+            "quest_reward",
+            key,
+            f"{label}: {area} ({source})",
+            "campaign",
+            f"Permanent campaign quest reward ({kind}, area lv {level}): {stat}",
+        )
+        for key, _, label, area, level, source, kind, stat, _, _ in rows
+    ]
+
+
+def _campaign_rewards(cur: sqlite3.Cursor) -> list[tuple]:
+    # PoB2 still exports Interludes. A6Beast grants points in two different areas.
+    rewards = []
+    for aid, area, act, level, raw in cur.execute(
+        "SELECT area_id, name, act, area_level, quests_json FROM campaign_areas "
+        "WHERE act IN (5, 6) ORDER BY progression_order"
+    ):
+        for q in json.loads(raw):
+            rewards.append(
+                (
+                    f"quest:{aid}:{q['quest_id']}",
+                    act,
+                    f"Act {act}",
+                    area,
+                    level,
+                    q["source"],
+                    q["reward_kind"],
+                    q["stat_text"],
+                    "[]",
+                    q.get("quest_points", 0),
+                )
+            )
+    return rewards
 
 
 def _refresh_localizations(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
@@ -739,11 +1310,23 @@ def _refresh_localizations(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
         _resolve_zh_localization_seed(bundled_dir)
     )
     cur.execute("DELETE FROM entity_names WHERE category = 'trade_stat'")
+    cur.execute(
+        "DELETE FROM zh_item_modifiers WHERE en_template LIKE '%DNT %' OR zh_template LIKE '%DNT %'"
+    )
     cur.executemany("INSERT OR IGNORE INTO entity_names VALUES (?, ?, ?, ?)", aliases)
     cur.executemany("INSERT OR IGNORE INTO zh_build_names VALUES (?, ?, ?)", names)
     # Keep existing client phrasings where Trade2 uses the same text for a
     # different context (e.g. a quest's "+1 Charm Slot" vs a belt implicit).
     cur.executemany("INSERT OR IGNORE INTO zh_item_modifiers VALUES (?, ?)", modifiers)
+    from sync_build_names_zh import generalize_singular_plural_modifiers
+
+    existing_mods = dict(
+        cur.execute("SELECT zh_template, en_template FROM zh_item_modifiers").fetchall()
+    )
+    expanded_mods = generalize_singular_plural_modifiers(existing_mods)
+    new_mods = [(zh, en) for zh, en in expanded_mods.items() if zh not in existing_mods]
+    if new_mods:
+        cur.executemany("INSERT OR IGNORE INTO zh_item_modifiers VALUES (?, ?)", new_mods)
     cur.executemany(
         "INSERT OR REPLACE INTO zh_build_names VALUES (?, ?, ?)",
         (row for row in names if row[0] in {"currency", "unique", "base_item", "skill"}),
@@ -760,9 +1343,12 @@ def _refresh_localizations(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
         "SELECT 'skill', en_name, zh_name FROM entity_names "
         "WHERE category = 'skill' AND locale = 'zh-CN' ORDER BY en_name, zh_name"
     )
-    for table in ("zh_build_names", "entity_names", "zh_item_modifiers"):
-        count = cur.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-        cur.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"{table}_count", str(count)))
+    # Area names and reward labels extracted from poe2db.tw/{cn,tw}/Quest.
+    labels = json.loads((bundled_dir / "quest_names_zh.json").read_text(encoding="utf-8"))
+    cur.executemany(
+        "INSERT OR IGNORE INTO entity_names VALUES ('quest', ?, ?, ?)",
+        [(en, locale, name) for locale, terms in labels.items() for en, name in terms.items()],
+    )
 
 
 def _apply_crafting_data_fixes(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
@@ -803,6 +1389,8 @@ def _apply_crafting_data_fixes(cur: sqlite3.Cursor, bundled_dir: Path) -> None:
 def refresh_direct_datc64_bundled_tables(
     bundled_dir: Path,
     out_sqlite: Path,
+    *,
+    pob_data_dir: Path | None = None,
 ) -> dict[str, str]:
     """Refresh localizations, mechanics and patch deltas on the direct client database."""
     mechanics_facts = json.loads((bundled_dir / "mechanics_facts.json").read_text(encoding="utf-8"))
@@ -821,6 +1409,15 @@ def refresh_direct_datc64_bundled_tables(
     conn = sqlite3.connect(tmp_sqlite)
     try:
         cur = conn.cursor()
+        cur.execute("DELETE FROM quest_rewards WHERE act >= 5")
+        cur.executemany(
+            "INSERT INTO quest_rewards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _campaign_rewards(cur),
+        )
+        quests = cur.execute(
+            "SELECT * FROM quest_rewards ORDER BY act, area_level, quest_key"
+        ).fetchall()
+        overlay_fts.extend(_quest_fts(quests))
         _refresh_localizations(cur, bundled_dir)
         zh_by_en_lower: dict[str, set[str]] = {}
         for en_nm, zh_nm in cur.execute("SELECT en_name, zh_name FROM entity_names"):
@@ -848,6 +1445,17 @@ def refresh_direct_datc64_bundled_tables(
                 "INSERT INTO patch_1_0_deltas VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 delta_rows,
             )
+
+        # The client retains legacy currencies. Apply the same drop exclusions as the
+        # RePoE build while preserving the records for Standard and historical lookups.
+        overrides = json.loads((bundled_dir / "weights_overrides.json").read_text("utf-8"))
+        removed = [
+            (name,) for name in set(overrides["removed_levers_in_patch"]) | PATCH_1_0_REMOVED_LEVERS
+        ]
+        cur.executemany(
+            "UPDATE crafting_levers SET is_active_drop_in_patch = 0 WHERE name = ?", removed
+        )
+        cur.executemany("UPDATE base_items SET is_live_poe2 = 0 WHERE name = ?", removed)
 
         # Normalize direct-datc64 1.0 crafting metadata & mixed boolean-1 vs 1000 mod weights:
         # 1. Raw Bloodstone & Upgrading Forgemarks (Act 1-2 ilvl <= 35 per keyword)
@@ -883,28 +1491,56 @@ def refresh_direct_datc64_bundled_tables(
 
         cur.execute(
             "DELETE FROM knowledge_fts WHERE doc_type IN "
-            "('mechanic_fact', 'mechanics_fact', 'patch_delta')"
+            "('mechanic_fact', 'mechanics_fact', 'patch_delta', 'quest_reward')"
         )
         cur.executemany("INSERT INTO knowledge_fts VALUES (?, ?, ?, ?, ?)", overlay_fts)
         _refresh_unique_rolls(cur, bundled_dir)
+        overlay_meta = _apply_poe2db_overlays(cur, bundled_dir, zh_by_en_lower)
+        _refresh_direct_gem_quality_stats(cur, pob_data_dir)
+        _refresh_passive_unlock_constraints(cur, bundled_dir, pob_data_dir)
 
         cur.execute(
             "DELETE FROM knowledge_cjk_fts WHERE doc_type IN "
-            "('mechanic_fact', 'mechanics_fact', 'patch_delta')"
+            "('mechanic_fact', 'mechanics_fact', 'patch_delta', 'quest_reward')"
         )
         cjk_fts_rows: list[tuple[str, str, str, str, str]] = []
+        quest_terms = {
+            q[0]: zh_by_en_lower.get(q[3].lower(), set()) | zh_by_en_lower.get(q[7].lower(), set())
+            for q in quests
+        }
         for dt, did, title, cat, _body in overlay_fts:
             zh_terms = set(zh_by_en_lower.get(title.lower(), ()))
+            if dt == "quest_reward":
+                zh_terms.update(quest_terms[did])
             if dt == "patch_delta" and did in delta_cjk_by_id:
                 zh_terms.update(delta_cjk_by_id[did])
             cjk_fts_rows.append((dt, did, title, " ".join(sorted(zh_terms)), cat))
         cur.executemany("INSERT INTO knowledge_cjk_fts VALUES (?, ?, ?, ?, ?)", cjk_fts_rows)
+        _enforce_removed_gems_inactive(cur)
+        meta_patch_row = cur.execute("SELECT value FROM meta WHERE key = 'patch'").fetchone()
+        direct_patch = (
+            str(meta_patch_row[0]).strip() if meta_patch_row and meta_patch_row[0] else SYNC_PATCH
+        )
+        _refresh_skill_support_rpn_tables(cur, pob_data_dir, target_patch=direct_patch)
+        if direct_patch.startswith("1.0"):
+            _apply_patch_overrides(cur, bundled_dir, direct=True)
 
+        for table in (
+            "zh_build_names",
+            "entity_names",
+            "zh_item_modifiers",
+            "skill_effect_types",
+            "gem_granted_effects",
+        ):
+            count = cur.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            cur.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"{table}_count", str(count)))
         fts_total = int(cur.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0])
         for meta_key, meta_val in (
             ("mechanics_facts_count", str(len(mf_rows))),
             ("patch_1_0_deltas_count", str(len(delta_rows))),
             ("fts_docs_count", str(fts_total)),
+            ("quest_rewards_count", str(len(quests))),
+            *overlay_meta.items(),
         ):
             cur.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (meta_key, meta_val))
 
@@ -936,10 +1572,25 @@ def main() -> None:
         ),
     )
     parser.add_argument("--out", type=Path, default=get_target_gamedata_db_path())
+    parser.add_argument(
+        "--refresh-poe2db-overlays",
+        action="store_true",
+        help=(
+            "Re-fetch poe2db.tw pages for blank live uniques and Act 5 spectres and rewrite "
+            "data/overlays/*.json before syncing (network). Regular syncs apply them offline."
+        ),
+    )
     args = parser.parse_args()
 
+    if args.refresh_poe2db_overlays:
+        refresh_poe2db_overlays(args.bundled_dir)
+
     if _is_direct_datc64_db(args.out):
-        counts = refresh_direct_datc64_bundled_tables(args.bundled_dir, args.out)
+        counts = refresh_direct_datc64_bundled_tables(
+            args.bundled_dir,
+            args.out,
+            pob_data_dir=args.pob_data_dir,
+        )
     else:
         repoe_dir, ee2_data_dir = ensure_upstream_cache(args.cache_dir)
         if args.tree_json is None:

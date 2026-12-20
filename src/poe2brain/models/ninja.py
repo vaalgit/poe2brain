@@ -114,6 +114,8 @@ class NinjaBuildEntry(Poe2Model):
     corpus_skill_count: int | None = None
     mobility_tags: list[str] = Field(default_factory=list)
     t0_chase_uniques: list[str] = Field(default_factory=list)
+    sheet_dps_unreliable: bool = False
+    unmodeled_combo_factors: list[str] = Field(default_factory=list)
     sleeper_score: float | None = None
     ninja_url: str
     character_url: str = ""
@@ -179,6 +181,7 @@ class NinjaCharacterImport(Poe2Model):
         "maxroll_pob",
         "maxroll_planner",
         "mobalytics_guide",
+        "d2core_planner",
         "pobbin_pob",
         "pastebin_pob",
         "poeninja_archived_corpus",

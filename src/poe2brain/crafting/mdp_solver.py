@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, lru_cache
 from typing import Any
 
 from poe2brain.config import DEFAULT_LEAGUE, get_cache_dir
+from poe2brain.crafting import mechanics
 from poe2brain.crafting._linalg import solve_multi_rhs_linear, tarjan_sccs_active
 from poe2brain.crafting.mechanics import (
     CurrencyRule,
@@ -36,6 +37,7 @@ from poe2brain.crafting.pool import (
     _norm_key,
     exact_three_choice_unveil_prob,
 )
+from poe2brain.models.crafting import TransferBranch, TransferPreview
 from poe2brain.models.items import ItemRarity
 from poe2brain.trade.price_snapshot import PriceSnapshot, load_offline_price_snapshot
 
@@ -85,7 +87,8 @@ def _whittle_minimum(
 
 @lru_cache(maxsize=4096)
 def _minimum_shares(
-    distributions: tuple[tuple[tuple[int, int], ...], ...], threshold: int,
+    distributions: tuple[tuple[tuple[int, int], ...], ...],
+    threshold: int,
 ) -> tuple[float, ...]:
     """Integrate tied minima for pooled rolls, conditional on a level below threshold."""
     weights = [dict(d) for d in distributions]
@@ -113,7 +116,11 @@ def _minimum_shares(
 
 
 def _pooled_whittle(
-    bucket: Any, blocks: Sequence[int], prefixes: int, suffixes: int, threshold: int,
+    bucket: Any,
+    blocks: Sequence[int],
+    prefixes: int,
+    suffixes: int,
+    threshold: int,
 ) -> tuple[dict[int, float], float, float]:
     levels = (
         tuple(bucket.blk_lvls[i] for i in blocks)
@@ -122,8 +129,33 @@ def _pooled_whittle(
     )
     shares = _minimum_shares(levels, threshold)
     end = len(blocks) + prefixes
-    return dict(zip(blocks, shares, strict=False)), sum(shares[len(blocks):end]), sum(shares[end:])
+    return (
+        dict(zip(blocks, shares, strict=False)),
+        sum(shares[len(blocks) : end]),
+        sum(shares[end:]),
+    )
 
+
+@dataclass(frozen=True, slots=True)
+class ForgeLocks:
+    """Non-target locked slots in addition to the locked target mask."""
+
+    prefixes: int
+    suffixes: int
+
+
+@dataclass(frozen=True, slots=True)
+class PendingTransfer:
+    """The next action depends on where the orb landed, before the bench reveal."""
+
+    remaining_marks: int
+
+    @property
+    def direct(self) -> bool:
+        return self.remaining_marks == 0
+
+
+FractureState = bool | ForgeLocks | PendingTransfer
 
 # Abstract MDP state tuple:
 # (rarity_int, hit_mask, blocked_mask, P, S, has_desecrated, has_fractured,
@@ -134,7 +166,7 @@ def _pooled_whittle(
 # marks a non-target Crafted modifier carried in from an imported item. GGG allows only
 # `crafted_modifier_limit()` Crafted modifiers per item, so a full mask refuses every
 # Essence/Alloy until a removal clears the crafted target.
-MdpState = tuple[int, int, int, int, int, int, bool, int, Whittle, tuple[str, ...], int]
+MdpState = tuple[int, int, int, int, int, int, FractureState, int, Whittle, tuple[str, ...], int]
 
 _RARITY_TO_INT: dict[ItemRarity, int] = {
     ItemRarity.NORMAL: 0,
@@ -284,6 +316,10 @@ class MdpAction:
     label: str
     lever_ids: tuple[str, ...]
     is_recovery: bool = False
+    clicks: int = 1
+    remaining_marks: int = 0
+    transfer_cleanup: bool = False
+    transfer_branches: tuple[TransferBranch, ...] = ()
 
 
 _SOLVER_KIND_ORDER: tuple[OperatorKind, ...] = (
@@ -298,7 +334,7 @@ _SOLVER_KIND_ORDER: tuple[OperatorKind, ...] = (
 
 
 def compile_solver_actions(
-    solver: Any, specs: Sequence[TargetSpec], *, required_hits: int
+    solver: Any, specs: Sequence[TargetSpec], *, required_hits: int, has_jackpots: bool = False
 ) -> list[MdpAction]:
     """Compile priced solver actions from parsed currency/Omen rules.
 
@@ -412,7 +448,295 @@ def compile_solver_actions(
             continue
         _add_variants(op)
 
+    # Only the concrete input has exact tier identities. A guaranteed conversion can
+    # terminate here, but must never leak into a later state with the same hit mask.
+    initial = solver.init_state
+    if any(m.pending_mark or m.mod_id.startswith("Unknown_") for m in initial.mods):
+        return compiled
+    missing = [sp for sp in specs if not sp.is_satisfied_by(initial)]
+    if (
+        initial.rarity == ItemRarity.RARE
+        and len(missing) == 1
+        and len(specs) == required_hits
+        and not solver.imp_prot_p
+        and not solver.imp_prot_s
+    ):
+        protected = {mid for sp in specs if sp not in missing for mid in sp.matching_mod_ids}
+        for kind in (OperatorKind.RESIST_FLUX, OperatorKind.UPGRADING_FORGEMARK):
+            for op in kernel.operators_of_kind(kind):
+                if (
+                    _price(op.lever) is None
+                    or not engine.lever_matches_base_class(solver.base, op.lever)
+                    or (op.max_item_level and solver.ilvl > op.max_item_level)
+                ):
+                    continue
+                result = engine.evaluate_action(
+                    initial,
+                    set(missing[0].matching_mod_ids),
+                    op.lever.name,
+                    protected_mod_ids=protected,
+                )
+                if result.hit_probability != 1 or result.collateral_remove_probability:
+                    continue
+                _try_add(op.lever, (), kind)
+                if kind == OperatorKind.UPGRADING_FORGEMARK:
+                    compiled[-1] = replace(
+                        compiled[-1],
+                        clicks=2,
+                        label=f"{op.lever.name} on {missing[0].family_id} → reforge",
+                    )
+
+    if any(
+        sp.matching_entries
+        and all(m.required_level > initial.ilvl for m in sp.matching_entries)
+        and any(
+            (nxt := kernel.upgrade_tier(initial, mod)) and nxt.mod_id in sp.matching_mod_ids
+            for mod in initial.mods
+        )
+        for sp in missing
+    ) and not any(a.kind == OperatorKind.UPGRADING_FORGEMARK for a in compiled):
+        raise ValueError(
+            "This tier is above the natural item level. Finish other targets first and "
+            "supply a price for an eligible Upgrading Forgemark."
+        )
+
+    marks = [
+        op
+        for op in kernel.operators_of_kind(OperatorKind.FORGEMARK)
+        if engine.lever_matches_base_class(solver.base, op.lever)
+        and solver.ilvl >= op.min_mod_level
+        and (op.max_item_level is None or solver.ilvl <= op.max_item_level)
+        and _price(op.lever) is not None
+    ]
+    for op in marks:
+        # A failed one-shot finish consumes the base. Only offer it if restart is legal.
+        if solver.can_restart:
+            for side in (AffixSide.PREFIX, AffixSide.SUFFIX):
+                _try_add(op.lever, (), op.kind)
+                compiled[-1] = replace(
+                    compiled[-1],
+                    side_con=side,
+                    floor=op.min_mod_level,
+                    label=f"{op.lever.name} on unwanted {side.value} → reforge",
+                    clicks=2,
+                )
+
+    if (
+        solver.exploit_mode
+        and mechanics.FRACTURE_TRANSFER_AVAILABLE
+        and marks
+        and required_hits >= 2
+        and len(set(solver.spec_is_prefix)) == 1
+        and not (solver.imp_prot_p or solver.imp_prot_s or has_jackpots)
+    ):
+        side = AffixSide.SUFFIX if solver.spec_is_prefix[0] else AffixSide.PREFIX
+        _compile_transfer_actions(compiled, engine, initial, price_book, side)
+        if (
+            initial.rarity == ItemRarity.MAGIC
+            and initial.prefix_count == initial.suffix_count == 1
+            and not initial.has_fractured
+            and not initial.has_desecrated
+            and len(missing) == len(specs) - 1
+            and any(a.transfer_branches for a in compiled)
+        ):
+            _compile_mark_preparation(compiled, engine, initial, price_book, side)
     return compiled
+
+
+def _compile_mark_preparation(
+    compiled: list[MdpAction],
+    engine: ModPoolEngine,
+    state: CraftingState,
+    prices: PriceBook,
+    side: AffixSide,
+) -> None:
+    """On a concrete magic base, force two expendable lines opposite the keeper."""
+    candidates = []
+    for op in engine.kernel.operators_of_kind(OperatorKind.REGULAR_ESSENCE):
+        price = prices.price_of(op.lever)
+        if price is None or (op.max_item_level and state.ilvl > op.max_item_level):
+            continue
+        forced = engine._lookup_forced_mod_entry(state.base, op.lever)
+        if not forced or forced.affix_side != side or forced.mod_id == MARK_OF_ABYSS_MOD_ID:
+            continue
+        if not engine.kernel.can_apply_forced_mod(state, forced, ItemRarity.RARE):
+            continue
+        rare = state.clone()
+        rare.rarity = ItemRarity.RARE
+        rare.mods.append(CraftingMod.from_entry(forced))
+        for exalt in compiled:
+            if exalt.kind != OperatorKind.EXALT or exalt.side_con != side or len(exalt.omens) != 1:
+                continue
+            if engine.eligible_pool(rare, side_constraint=side, min_mod_level=exalt.floor):
+                candidates.append((price + exalt.cost_ex, op.lever, exalt))
+    if candidates:
+        cost, essence, exalt = min(candidates, key=lambda c: c[0])
+        compiled.append(
+            replace(
+                exalt,
+                action_idx=len(compiled),
+                kind=OperatorKind.MARK_PREPARATION,
+                lever_ids=(essence.lever_id, *exalt.lever_ids),
+                cost_ex=cost,
+                clicks=2,
+                label=f"{essence.name} → {exalt.label} (fill {side.value} slots)",
+            )
+        )
+
+
+def _transfer_materials(
+    engine: ModPoolEngine, state: CraftingState, prices: PriceBook, sides: list[AffixSide]
+) -> list[LeverEntry]:
+    """Fill each chosen slot with the cheapest legal mark. A blood vial may replace one suffix."""
+
+    def priced(kind: OperatorKind) -> list[OperatorSpec]:
+        return [
+            op
+            for op in engine.kernel.operators_of_kind(kind)
+            if engine.lever_matches_base_class(state.base, op.lever)
+            and state.ilvl >= op.min_mod_level
+            and (op.max_item_level is None or state.ilvl <= op.max_item_level)
+            and prices.price_of(op.lever) is not None
+        ]
+
+    candidates = priced(OperatorKind.FORGEMARK)
+    if not candidates:
+        return []
+    mark = min(candidates, key=lambda op: prices.price_of(op.lever)).lever
+    materials = [mark] * len(sides)
+    blood = [op for op in priced(OperatorKind.BLOODMARK) if op.rule.side in sides]
+    if blood:
+        vial = min(blood, key=lambda op: prices.price_of(op.lever))
+        if prices.price_of(vial.lever) < prices.price_of(mark):
+            materials[sides.index(vial.rule.side)] = vial.lever
+    return materials
+
+
+def transfer_preview(
+    engine: ModPoolEngine,
+    state: CraftingState,
+    specs: Sequence[TargetSpec],
+    prices: PriceBook,
+    exploit_mode: bool,
+) -> TransferPreview | None:
+    """Quote just the target lock, even when the starting item already satisfies that goal."""
+    if not (exploit_mode and mechanics.FRACTURE_TRANSFER_AVAILABLE):
+        return None
+    if (
+        state.rarity != ItemRarity.RARE
+        or state.has_fractured
+        or state.has_desecrated
+        or any(m.pending_mark or m.mod_id.startswith("Unknown_") for m in state.mods)
+    ):
+        return None
+    fracture = next(iter(engine.kernel.operators_of_kind(OperatorKind.FRACTURE)), None)
+    if not fracture or len(state.mods) != fracture.rule.min_mods:
+        return None
+    keep = [
+        i for i, m in enumerate(state.mods) if any(m.mod_id in sp.matching_mod_ids for sp in specs)
+    ]
+    if len(keep) != 1:
+        return None
+    slots = [i for i in range(len(state.mods)) if i != keep[0]]
+    sides = [state.mods[i].affix_side for i in slots]
+    materials = _transfer_materials(engine, state, prices, sides)
+    orb = prices.price_of(fracture.lever)
+    cost = (orb + sum(prices.price_of(m) for m in materials)) if orb and materials else None
+    p = 1 / len(state.mods)
+    return {
+        "exploit_mode": True,
+        "warning": mechanics.TRANSFER_WARNING,
+        "keep_mod_index": keep[0] + 1,
+        "mark_mod_indices": [i + 1 for i in slots],
+        "marks": [m.name for m in materials] or None,
+        "then": f"{fracture.lever.name} before reveal. Add no other affix.",
+        "direct_probability": p,
+        "transfer_probability": 1 - p,
+        "target_lock_probability_if_unpatched": 1.0,
+        "setup_cost_exalted": cost,
+        "on_direct": "Annul unlocked marks only after confirming the target is locked.",
+        "on_mark": "Reforge all remaining marks. Every revealed roll locks too.",
+        "can_prune_safely": len(set(sides)) == 1 and sides[0] != state.mods[keep[0]].affix_side,
+    }
+
+
+def _compile_transfer_actions(
+    compiled: list[MdpAction],
+    engine: ModPoolEngine,
+    state: CraftingState,
+    prices: PriceBook,
+    side: AffixSide,
+) -> None:
+    """Opposite-side extra locks cannot block the requested families in this subgraph."""
+    kernel = engine.kernel
+    fracture = next((a for a in compiled if a.kind == OperatorKind.FRACTURE), None)
+    annul = next((a for a in compiled if a.kind == OperatorKind.ANNUL and not a.omens), None)
+    selective = next(
+        (
+            a
+            for a in compiled
+            if a.kind == OperatorKind.ANNUL and a.side_con == side and len(a.omens) == 1
+        ),
+        None,
+    )
+    if fracture and annul:
+        count = kernel.operator_for(fracture.lever).rule.min_mods - 1
+        materials = _transfer_materials(engine, state, prices, [side] * count)
+        label = " + ".join(m.name for m in materials)
+        # Direct hit: remove all the unlocked marks. On a miss compare keeping the
+        # whole batch vs pruning first. Each branch gets its own continuation state.
+        cleanups = {}
+        for keep in range(count + 1):
+            n = count - keep
+            removal = annul if keep == 0 else selective
+            if n and not removal:
+                continue
+            cost = n * removal.cost_ex if n else 0.0
+            desc = f"{n} × ({removal.label})" if n else ""
+            if keep:
+                desc += (" → " if n else "") + f"Reforge {keep} mark(s)"
+            cleanups[keep] = replace(
+                removal or fracture,
+                action_idx=len(compiled),
+                kind=OperatorKind.FRACTURE_TRANSFER,
+                transfer_cleanup=True,
+                remaining_marks=keep,
+                side_con=side,
+                clicks=n + int(keep > 0),
+                cost_ex=cost,
+                lever_ids=removal.lever_ids * n if n else (),
+                label=desc,
+                is_recovery=False,
+            )
+            compiled.append(cleanups[keep])
+        for keep in cleanups:
+            if not keep:
+                continue
+            branches: tuple[TransferBranch, ...] = tuple(
+                {
+                    "orb_lands_on": "pending_mark" if n else "target",
+                    "probability": (count if n else 1) / (count + 1),
+                    "then": cleanups[n].label,
+                    "cleanup_cost_exalted": cleanups[n].cost_ex,
+                    "final_locks": 1 + n,
+                }
+                for n in (0, keep)
+            )
+            compiled.append(
+                replace(
+                    fracture,
+                    action_idx=len(compiled),
+                    kind=OperatorKind.FRACTURE_TRANSFER,
+                    remaining_marks=keep,
+                    transfer_branches=branches,
+                    side_con=side,
+                    clicks=count + 1,
+                    lever_ids=(*(m.lever_id for m in materials), *fracture.lever_ids),
+                    cost_ex=fracture.cost_ex + sum(prices.price_of(m) for m in materials),
+                    label=f"{mechanics.TRANSFER_WARNING} | Mark all {side.value} slots ({label}), "
+                    f"then {fracture.label} BEFORE reveal",
+                )
+            )
 
 
 @dataclass(slots=True)
@@ -495,6 +819,8 @@ class MdpSolution:
         key_om = tuple(omens)
         for tr in self.transitions[state_id]:
             act = self.actions[tr.action_idx]
+            if act.transfer_branches:
+                continue  # A mark batch and an ordinary Fracturing Orb have different costs.
             if act.lever.name == lever_name and tuple(o.name for o in act.omens) == key_om:
                 return self._decompose_q(state_id, tr)
         return None
@@ -604,6 +930,86 @@ class _HitMaskTagsMixin:
     spec_adds_no_tags: tuple[tuple[str, ...], ...]
     _no_tags_cache: dict[int, tuple[str, ...]]
 
+    def _initial_recipes(self, initial, intern, transition):
+        """Only the original item has known tiers and exact Essence family conflicts."""
+        recipes = []
+        for act in self.actions:
+            if act.kind == OperatorKind.MARK_PREPARATION:
+                prefix = act.side_con == AffixSide.PREFIX
+                # The two expendable rolls are opposite every goal and no jackpots are tracked.
+                dest = intern(
+                    (
+                        2,
+                        initial[1],
+                        0,
+                        initial[3] + 2 * prefix,
+                        initial[4] + 2 * (not prefix),
+                        *initial[5:],
+                    )
+                )
+                if dest < 0:
+                    continue
+            elif act.kind in (OperatorKind.RESIST_FLUX, OperatorKind.UPGRADING_FORGEMARK):
+                dest = _TERM_ID
+            else:
+                continue
+            recipes.append(transition(act.action_idx, act.cost_ex, ((dest, 1.0),)))
+        return recipes
+
+    def _forge_outcomes(self, state, act, fracture, *, is_last, pack):
+        """Shared v1/v2 transitions. Keep each conditional cleanup cost on its own edge."""
+        rarity, hit, block, p, s, desec = state[:6]
+        if rarity != 2 or desec:
+            return []
+        prefix = act.side_con == AffixSide.PREFIX
+        if act.kind == OperatorKind.FRACTURE_TRANSFER:
+            if isinstance(fracture, PendingTransfer):
+                if not act.transfer_cleanup or fracture.remaining_marks != act.remaining_marks:
+                    return []
+                extra = fracture.remaining_marks
+                locks = ForgeLocks(extra, 0) if prefix else ForgeLocks(0, extra)
+                return [
+                    (
+                        pack(
+                            hit,
+                            0,
+                            p if not prefix else extra,
+                            s if prefix else extra,
+                            locks if extra else True,
+                            hit,
+                        ),
+                        1.0,
+                    )
+                ]
+            if (
+                fracture
+                or act.transfer_cleanup
+                or block
+                or hit.bit_count() != 1
+                or p + s != len(act.lever_ids)
+                or (s if prefix else p) != 1
+            ):
+                return []
+            return [
+                (
+                    pack(hit, 0, p, s, PendingTransfer(0 if direct else act.remaining_marks), hit),
+                    prob,
+                )
+                for direct, prob in ((True, 1 / (p + s)), (False, 1 - 1 / (p + s)))
+            ]
+        if fracture or not is_last or self.imp_prot_p or self.imp_prot_s:
+            return []
+        hp, hs, bp, bs = self._mask_side_counts(hit, block)
+        if (p <= hp and prefix) or (s <= hs and not prefix):
+            return []
+        # Remove a same-family blocker first. A different remaining blocker prevents a finish.
+        if block and (bp if prefix else bs) != block.bit_count():
+            return []
+        sub = pack(hit, 0, p - prefix, s - (not prefix), False, 0)
+        draws = self._single_draw_dist(sub, next_rarity_int=2, side_con=None, floor=act.floor)
+        # All non-goal outcomes go to the graph's restart node (locked miss).
+        return [(pack(n[1], n[2], n[3], n[4], True, n[1] & ~hit), pr) for n, pr in draws]
+
     def _no_tags_for_hit_mask(self, hit_mask: int) -> tuple[str, ...]:
         cached = self._no_tags_cache.get(hit_mask)
         if cached is not None:
@@ -634,7 +1040,9 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         init_state: CraftingState,
         extra_protected_mods: Sequence[CraftingMod] = (),
         extra_protected_penalty_ex: float = 0.0,
+        exploit_mode: bool = False,
     ) -> None:
+        self.exploit_mode = exploit_mode
         self.engine = engine
         self.base = base
         self.ilvl = ilvl
@@ -660,8 +1068,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         # A target only rollable from the Desecrated pool makes Desecration mandatory, so
         # restarting is never a cheaper substitute for it.
         self.needs_desecration = any(
-            sp.matching_entries
-            and all(e.source_pool == "desecrated" for e in sp.matching_entries)
+            sp.matching_entries and all(e.source_pool == "desecrated" for e in sp.matching_entries)
             for sp in specs
         )
         self.spec_fams: tuple[str, ...] = tuple(sp.family_id for sp in specs)
@@ -756,6 +1163,11 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         self._suffix_target_mask: int = sum(
             (1 << i) for i in range(self.k) if not self.spec_is_prefix[i]
         )
+        self._forge_actions = [
+            a
+            for a in self.actions
+            if a.kind in (OperatorKind.FORGEMARK, OperatorKind.FRACTURE_TRANSFER)
+        ]
         self._actions_normal: list[MdpAction] = [
             a for a in self.actions if a.kind in (OperatorKind.TRANSMUTE, OperatorKind.ALCHEMY)
         ]
@@ -874,7 +1286,9 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         rem_nonhits = (p_cnt - hit_p - self.imp_prot_p - self.fixed_frac_junk_p) + (
             s_cnt - hit_s - self.imp_prot_s - self.fixed_frac_junk_s
         )
-        if (
+        if isinstance(has_fractured, ForgeLocks):
+            rem_nonhits -= has_fractured.prefixes + has_fractured.suffixes
+        elif (
             has_fractured
             and locked_hit_mask == 0
             and self.fixed_frac_junk_p + self.fixed_frac_junk_s == 0
@@ -930,16 +1344,10 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         )
         raw_cands: list[tuple[ModEntry, int]] = []
         for pname in pools_to_scan:
-            for mod in self.engine.get_mod_tiers(self.base.poe2db_slug, pname):
-                if mod.affix_side not in (AffixSide.PREFIX, AffixSide.SUFFIX):
-                    continue
-                if mod.required_level > self.ilvl:
-                    continue
-                if boss_tag is not None and mod.boss_tag != boss_tag:
-                    continue
-                if any(f in blocked_fams for f in mod.families):
-                    continue
-                if not self.engine._is_tag_eligible(mod, eff_tags):
+            for mod in self.engine.spawn_pool(
+                self.base.poe2db_slug, pname, self.ilvl, frozenset(eff_tags), boss_tag
+            ):
+                if not blocked_fams.isdisjoint(mod.families):
                     continue
                 w = 1000 if (boss_tag is not None and pname == "desecrated") else mod.weight
                 if w <= 0:
@@ -1356,7 +1764,9 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         hp, hs, bp, bs = self._mask_side_counts(hit_mask, blocked_mask)
         frac_junk_p = self.fixed_frac_junk_p
         frac_junk_s = self.fixed_frac_junk_s
-        if has_frac and locked_mask == 0 and frac_junk_p + frac_junk_s == 0:
+        if isinstance(has_frac, ForgeLocks):
+            frac_junk_p, frac_junk_s = has_frac.prefixes, has_frac.suffixes
+        elif has_frac and locked_mask == 0 and frac_junk_p + frac_junk_s == 0:
             # 1 generic fractured junk mod (assign conservatively to whichever side has junk)
             if p_cnt - hp - bp > 0:
                 frac_junk_p = 1
@@ -1757,6 +2167,29 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                 )
                 rem_cache[ckey] = got
             return got
+
+        if act.kind in (OperatorKind.FORGEMARK, OperatorKind.FRACTURE_TRANSFER):
+            outcomes = self._forge_outcomes(
+                state,
+                act,
+                has_frac,
+                is_last=hit_mask.bit_count() == self.k - 1,
+                pack=lambda h, b, p, s, f, locks: (
+                    2,
+                    h,
+                    b,
+                    p,
+                    s,
+                    0,
+                    f,
+                    locks,
+                    False,
+                    self._no_tags_for_hit_mask(h),
+                    # A Forgemark reforge never adds a Crafted modifier; keep the ones still on it.
+                    crafted & (h | self._crafted_junk_bit),
+                ),
+            )
+            return (outcomes, 0.0) if outcomes else None
 
         if act.kind == OperatorKind.TRANSMUTE:
             if rarity_int != 0:
@@ -2200,9 +2633,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
         r_val = _INF
         vals: list[float] = [0.0] + [_INF] * (n_st - 1)
         for _ in range(12):
-            active_outs = [
-                trs[s][pol[s]][1] if pol[s] >= 0 else None for s in range(n_st)
-            ]
+            active_outs = [trs[s][pol[s]][1] if pol[s] >= 0 else None for s in range(n_st)]
             active_outs[0] = None
             sccs = tarjan_sccs_active(n_st, range(1, n_st), active_outs, [-1] * n_st)
             al = [0.0] * n_st
@@ -2324,6 +2755,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             return sid
 
         init_id = _intern(init_abs)
+        recipes = self._initial_recipes(init_abs, _intern, _StateTransitions)
         normal_id: int | None = None
         if self.can_restart or include_normal_anchor:
             normal_id = _intern(normal_abs)
@@ -2463,6 +2895,15 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                                 continue
                         cand_acts.append(a)
 
+            if isinstance(st[6], PendingTransfer):
+                cand_acts = [
+                    a
+                    for a in self._forge_actions
+                    if a.transfer_cleanup and a.remaining_marks == st[6].remaining_marks
+                ]
+            elif rarity_i == 2 and not st[6] and not st[5]:
+                cand_acts.extend(a for a in self._forge_actions if not a.transfer_cleanup)
+
             rem_cache: dict[
                 tuple[AffixSide | None, bool, bool], tuple[list[tuple[MdpState, float]], float]
             ] = {}
@@ -2507,6 +2948,10 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                 )
             transitions[sid] = st_trs
 
+        if recipes and init_id != _TERM_ID:
+            states.append(states[init_id])
+            transitions.append(transitions[init_id] + recipes)
+            init_id = len(states) - 1
         n_states = len(states)
 
         # Reverse-BFS from TERM (0) to construct a guaranteed proper initial policy pi_0
@@ -2724,4 +3169,3 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
             full_hit_mask=self.full_hit_mask,
             solver=self,
         )
-

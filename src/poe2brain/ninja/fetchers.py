@@ -38,6 +38,7 @@ from poe2brain.ninja.xml_inspector import (
     inspect_pob2_xml_or_code,
     is_non_primary_skill,
 )
+from poe2brain.snapshot_cache import SNAPSHOT_TTL_SECONDS
 
 POENINJA_ORIGIN: str = "https://poe.ninja"
 POENINJA_BUILD_INDEX_URL: str = f"{POENINJA_POE2_BASE_URL}/data/build-index-state"
@@ -47,9 +48,10 @@ POENINJA_CHAR_POB_RAW_URL: str = f"{POENINJA_ORIGIN}/poe2/pob/raw/overview/code"
 POENINJA_SHARE_POB_RAW_BASE_URL: str = f"{POENINJA_ORIGIN}/poe2/pob/raw"
 POENINJA_DICTIONARY_BASE_URL: str = f"{POENINJA_ORIGIN}/api/lookup/poe2/builds/dictionary"
 
-DEFAULT_BUILD_INDEX_TTL_SECONDS: float = 1800.0
-DEFAULT_SNAPSHOT_TTL_SECONDS: float = 900.0
-DEFAULT_CHAR_POB_TTL_SECONDS: float = 1800.0
+
+DEFAULT_BUILD_INDEX_TTL_SECONDS = SNAPSHOT_TTL_SECONDS
+DEFAULT_SNAPSHOT_TTL_SECONDS = SNAPSHOT_TTL_SECONDS
+DEFAULT_CHAR_POB_TTL_SECONDS = SNAPSHOT_TTL_SECONDS
 DEFAULT_DICTIONARY_TTL_SECONDS: float = 86400.0
 DEFAULT_MIN_UNCACHED_CHAR_INTERVAL_SECONDS: float = 1.0
 
@@ -90,6 +92,7 @@ ShareSourceKind = Literal[
     "maxroll_pob",
     "maxroll_planner",
     "mobalytics_guide",
+    "d2core_planner",
     "pobbin_pob",
     "pastebin_pob",
     "poeninja_archived_corpus",
@@ -319,7 +322,7 @@ def get_snapshot_state(
     *,
     force_refresh: bool = False,
 ) -> NinjaSnapshotStateReport:
-    """Query live `build-index-state` (`30m` TTL) + `snapshot-versions` (`15m` TTL)
+    """Query live `build-index-state` + `snapshot-versions`
     across `Conquerors of Wraeclast`, `HC Conquerors of Wraeclast`,
     `SSF Conquerors of Wraeclast`, and `HC SSF Conquerors of Wraeclast`.
     """
@@ -344,6 +347,8 @@ def get_snapshot_state(
                     if lurl:
                         index_by_url[lurl.lower()] = row
     except httpx.HTTPError as exc:
+        if force_refresh:
+            raise
         notes.append(f"poe.ninja build-index-state unreachable ({type(exc).__name__}).")
 
     modes_out: dict[str, NinjaSnapshotInfo] = {}
@@ -407,6 +412,8 @@ def get_snapshot_state(
                             str(lbl) for lbl in sv0["timeMachineLabels"] if lbl
                         )
         except httpx.HTTPError as exc:
+            if force_refresh:
+                raise
             notes.append(
                 f"snapshot-versions ({league_url}) unreachable ({type(exc).__name__}); "
                 f"using default overview slug {default_snap!r}."
@@ -1125,8 +1132,12 @@ def fetch_character(
                         "(HTTP 404)." + (f" {profile_hint}" if profile_hint else "")
                     )
         else:
-            fallback = svc._find_corpus_fallback(
-                resolved_acct, resolved_char, league=disp_league, mode=p_snap.mode
+            fallback = (
+                None
+                if force_refresh
+                else svc._find_corpus_fallback(
+                    resolved_acct, resolved_char, league=disp_league, mode=p_snap.mode
+                )
             )
             if fallback is not None and fallback.get("pob_code"):
                 pob_code = str(fallback["pob_code"])

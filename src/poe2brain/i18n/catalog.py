@@ -8,6 +8,7 @@ import base64
 import binascii
 import json
 import re
+import sqlite3
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -325,9 +326,14 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
             rkind = str(row["reward_kind"])
             if rkind == "skill_points":
                 continue
+            # PoB2 #2812 still reads the original Config input IDs for these bonuses.
+            var = {
+                "The Cisterns": "questInterlude 2Khari CrossingMolten Shrine",
+                "Blighted Crypt": "questInterlude 3Kriar VillageLythara",
+            }.get(row["area"], f"quest{row['act_label']}{row['area']}{row['source']}")
             quests.append(
                 {
-                    "var": f"quest{row['act_label']}{row['area']}{row['source']}",
+                    "var": var,
                     "info": str(row["source"]),
                     "kind": rkind,
                     "stat_text": str(row["stat_text"]),
@@ -488,6 +494,7 @@ def canonical_chinese_names() -> dict[str, str]:
 
 # PoB groups support gems with skills and keystones with passives. GGG splits them.
 _ENTITY_TYPES = {
+    "gem": ("gem", "skill"),
     "skill": ("skill", "gem"),
     "granted_skill": ("skill",),
     "passive": ("passive", "keystone"),
@@ -504,14 +511,31 @@ def lookup_entity_name(
     db: GamedataDB, text: str, category: str | None = None, *, lang: str = "en"
 ) -> str | None:
     """Look up an exact official name in either direction, respecting entity type."""
-    if lang == "en":
-        rows = db.query_all("SELECT entity_type, en FROM entity_names_i18n WHERE name = ?", (text,))
-    else:
-        rows = db.query_all(
-            "SELECT entity_type, name FROM entity_names_i18n WHERE en = ? COLLATE NOCASE "
-            "AND lang = ?",
-            (text, lang),
-        )
+    try:
+        if lang == "en":
+            rows = db.query_all(
+                "SELECT entity_type, en FROM entity_names_i18n WHERE name = ?", (text,)
+            )
+        else:
+            rows = db.query_all(
+                "SELECT entity_type, name FROM entity_names_i18n WHERE en = ? COLLATE NOCASE "
+                "AND lang = ?",
+                (text, lang),
+            )
+    except sqlite3.OperationalError:
+        try:
+            if lang == "en":
+                rows = db.query_all(
+                    "SELECT category, en_name FROM entity_names WHERE zh_name = ?", (text,)
+                )
+            else:
+                rows = db.query_all(
+                    "SELECT category, zh_name FROM entity_names WHERE en_name = ? COLLATE NOCASE "
+                    "AND (lower(locale) = lower(?) OR lower(locale) LIKE lower(?) || '-%')",
+                    (text, lang, lang),
+                )
+        except sqlite3.OperationalError:
+            return None
     matches: dict[str, set[str]] = {}
     for kind, name in rows:
         matches.setdefault(kind, set()).add(name)

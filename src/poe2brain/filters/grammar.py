@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from poe2brain.config import BUNDLED_DATA_DIR, POE2_PATCH, get_gamedata_db_path
+from poe2brain.knowledge.patch_deltas import get_1_0_rename_map, item_renames
 
 VALID_BLOCK_TYPES: frozenset[str] = frozenset({"Show", "Hide", "Minimal"})
 
@@ -207,7 +208,21 @@ def _load_filter_1_0_manifest_json() -> dict:
     if not path.is_file():
         return {}
     data = json.loads(path.read_text(encoding="utf-8"))
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    currencies = data.get("new_items_by_class", {}).get("Stackable Currency", [])
+    renames = get_1_0_rename_map("augment")
+    for old in currencies:
+        if new := renames.get(old.lower()):
+            data["renamed_items"].append(
+                {
+                    "old": old,
+                    "new": new,
+                    "kind": "base_or_augment",
+                    "filter_class": "Stackable Currency",
+                }
+            )
+    return data
 
 
 _FILTER_1_0_MANIFEST: dict = _load_filter_1_0_manifest_json()
@@ -249,12 +264,7 @@ REMOVED_1_0_VISION_RUNES: frozenset[str] = frozenset(
     }
 )
 
-RENAMED_1_0_BASETYPES: dict[str, str] = {
-    "ancient greatblade": "Chieftain Sword",
-    "legacy of a worthy foe": "Legacy of Eyes of the Runefather",
-    "rune of acrobatics": "Rune of Liberation",
-    "sword spear": "Bladed Spear",
-}
+RENAMED_1_0_BASETYPES = item_renames().copy()
 
 RENAMED_1_0_SUPPORT_GEMS: dict[str, str] = {
     "accelerated growth ii": "Malignant Growth",
@@ -420,6 +430,10 @@ def get_filter_gamedata_index(db_path: Path | None = None) -> FilterGamedataInde
             if ic_id != clean_name:
                 internal_only[ic_id] = clean_name
 
+    # The direct SQLite import uses Quarterstaff for the client's Warstaff class.
+    if "Warstaff" in sqlite_to_filter:
+        sqlite_to_filter["Quarterstaff"] = sqlite_to_filter["Warstaff"]
+
     basetype_classes: dict[str, set[str]] = {}
     basetype_drop: dict[str, int] = {}
     live_bases: set[str] = set()
@@ -456,7 +470,14 @@ def get_filter_gamedata_index(db_path: Path | None = None) -> FilterGamedataInde
                 basetype_drop["Bladed Spear"] = int(drop_lvl or 1)
                 live_bases.add("Bladed Spear")
                 continue
+            # Direct client imports also use display names (Stackable Currency)
+            # or their singular form (Trial Coin instead of ItemisedSanctum).
             fc = sqlite_to_filter.get(ic_id, "")
+            if not fc and (is_live or ic_id in {"Vault Key", "Map Fragment"}):
+                if ic_id in valid_classes:
+                    fc = ic_id
+                elif ic_id + "s" in valid_classes:
+                    fc = ic_id + "s"
             s = basetype_classes.setdefault(name, set())
             if fc:
                 s.add(fc)
@@ -490,9 +511,7 @@ def get_filter_gamedata_index(db_path: Path | None = None) -> FilterGamedataInde
                 live_bases.add(name)
 
         for new_gem in set(RENAMED_1_0_SUPPORT_GEMS.values()):
-            gem_cls = (
-                "Skill Gems" if new_gem in _RENAMED_1_0_SKILL_GEM_TARGETS else "Support Gems"
-            )
+            gem_cls = "Skill Gems" if new_gem in _RENAMED_1_0_SKILL_GEM_TARGETS else "Support Gems"
             basetype_classes.setdefault(new_gem, set()).add(gem_cls)
             basetype_drop.setdefault(new_gem, 1)
             live_bases.add(new_gem)
@@ -596,12 +615,14 @@ def to_filter_class(sqlite_item_class: str, index: FilterGamedataIndex | None = 
     return mapped if mapped else None
 
 
-_TOKEN_RE = re.compile(r'"([^"]*)"|(==|!=|<=|>=|<|>|=|!)|([^\s"#]+)')
+_TOKEN_RE = re.compile(r'"(?P<quoted>[^"]*)"|(?P<op>==|!=|<=|>=|<|>|=|!)|(?P<word>[^\s"#]+)')
 _META_TYPE_RE = re.compile(r"\$type->([A-Za-z0-9_.-]+)")
 _META_TIER_RE = re.compile(r"\$tier->([A-Za-z0-9_.-]+)")
 
 
 def split_code_and_comment(line: str) -> tuple[str, str | None]:
+    if "#" not in line:
+        return line.rstrip(), None
     in_quotes = False
     for idx, ch in enumerate(line):
         if ch == '"':
@@ -612,15 +633,7 @@ def split_code_and_comment(line: str) -> tuple[str, str | None]:
 
 
 def tokenize_statement(code: str) -> list[tuple[Literal["quoted", "op", "word"], str, int]]:
-    out: list[tuple[Literal["quoted", "op", "word"], str, int]] = []
-    for m in _TOKEN_RE.finditer(code):
-        if m.group(1) is not None:
-            out.append(("quoted", m.group(1), m.start()))
-        elif m.group(2) is not None:
-            out.append(("op", m.group(2), m.start()))
-        elif m.group(3) is not None:
-            out.append(("word", m.group(3), m.start()))
-    return out
+    return [(m.lastgroup, m[m.lastgroup], m.start()) for m in _TOKEN_RE.finditer(code)]
 
 
 @dataclass(slots=True)

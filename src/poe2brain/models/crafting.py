@@ -2,7 +2,7 @@
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, TypedDict
 
 from pydantic import Field, field_validator
 
@@ -61,7 +61,33 @@ class CraftActionEval(Poe2Model):
     notes: str | None = None
 
 
+class TransferBranch(TypedDict):
+    orb_lands_on: Literal["target", "pending_mark"]
+    probability: float
+    then: str
+    cleanup_cost_exalted: float
+    final_locks: int
+
+
+class TransferPreview(TypedDict):
+    exploit_mode: bool
+    warning: str
+    keep_mod_index: int
+    mark_mod_indices: list[int]
+    marks: list[str] | None
+    then: str
+    direct_probability: float
+    transfer_probability: float
+    target_lock_probability_if_unpatched: float
+    setup_cost_exalted: float | None
+    on_direct: str
+    on_mark: str
+    can_prune_safely: bool
+
+
 class CraftPolicyStep(Poe2Model):
+    transfer_branches: list[TransferBranch] | None = None
+    exploit_mode: bool = False
     step_index: int
     when_state: str
     recommended_action: str
@@ -81,6 +107,7 @@ class TradeVsCraftComparison(Poe2Model):
 
 
 class CraftPlanResult(Poe2Model):
+    fracture_transfer: TransferPreview | None = None
     base_type: str
     item_level: int
     league: str = DEFAULT_LEAGUE
@@ -136,6 +163,7 @@ class CraftProfilePlan(Poe2Model):
 
 
 class CraftPlanV2Result(PricedReport):
+    fracture_transfer: TransferPreview | None = None
     solver: Literal["hypergraph_ssp_v2"] = "hypergraph_ssp_v2"
     base_type: str
     base_group_slug: str

@@ -22,23 +22,29 @@ permissions:
   issues: write
 
 concurrency:
-  group: watch-upstreams
+  group: watch-upstreams-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   watch:
     name: Check PoB2, RePoE2, EE2 & Live League Drift
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The serial headless suite alone exceeded 24 minutes at 97% on Ubuntu.
+    timeout-minutes: 60
+    env:
+      # A non-default ref is a full, check-only rehearsal, even without drift.
+      SYNC: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: ${{ env.SYNC == 'true' }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          enable-cache: true
+          enable-cache: ${{ env.SYNC == 'true' }}
           python-version: "3.12"
 
       - name: Install dependencies
@@ -53,17 +59,19 @@ jobs:
             --json-out dist/upstream_check.json \
             --md-out dist/upstream_check.md
           DRIFT="$(uv run python -c "import json; print('true' if json.load(open('dist/upstream_check.json'))['drift_detected'] else 'false')")"
-          echo "drift=${DRIFT}" >> "${GITHUB_OUTPUT}"
+          if [[ "$SYNC" != true || "$DRIFT" == true || "${{ inputs.force_rebuild }}" == true ]]; then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Cache headless LuaJIT runtime
-        if: steps.check.outputs.drift == 'true' || inputs.force_rebuild == true
+        if: env.SYNC == 'true' && steps.check.outputs.rebuild == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/poe2brain/pob2/bin
           key: luajit-linux-${{ hashFiles('scripts/bootstrap_pob2.sh') }}
 
       - name: Rebuild SQLite gamedata & bootstrap latest PathOfBuilding-PoE2
-        if: steps.check.outputs.drift == 'true' || inputs.force_rebuild == true
+        if: steps.check.outputs.rebuild == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -75,14 +83,16 @@ jobs:
 
       - name: Run ruff & full offline + headless PoB2 test suite
         id: verify
-        if: steps.check.outputs.drift == 'true' || inputs.force_rebuild == true
-        continue-on-error: true
+        if: steps.check.outputs.rebuild == 'true'
+        # Only the sync path needs to proceed to a draft PR after a failed check.
+        continue-on-error: ${{ env.SYNC == 'true' }}
         run: |
           uv run ruff check .
-          uv run pytest -v -k "not test_live_"
+          ./scripts/build_craft_core.sh
+          uv run pytest -v -ra --durations=20
 
       - name: Open or update automated upstream-sync Pull Request
-        if: steps.check.outputs.drift == 'true' || inputs.force_rebuild == true
+        if: env.SYNC == 'true' && steps.check.outputs.rebuild == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
@@ -93,7 +103,7 @@ jobs:
           fi
 
           BRANCH="chore/upstream-gamedata-sync"
-          git add src/poe2brain/config.py data/
+          git add src/poe2brain/config.py src/poe2brain/cli/_fast_common.py data/
           git -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -m "Sync upstream PoE2 gamedata & PathOfBuilding-PoE2 pin"

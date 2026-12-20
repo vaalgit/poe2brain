@@ -2,6 +2,7 @@
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
@@ -36,7 +37,12 @@ async def test_mcp_prompts(profile: str) -> None:
         prompts = (await client.list_prompts()).prompts
         assert {p.name for p in prompts} == _ARGUMENTS.keys()
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert tools <= {fn.__name__ for fn in _MCP_TOOL_REGISTRY}
+        reachable = set(tools)
+        if profile == "core":
+            result = await client.call_tool("poe2_module", {"action": "list"})
+            for module in json.loads(result.content[0].text)["modules"]:
+                reachable.update(module["tools"])
+        assert reachable - {"poe2_module"} == {fn.__name__ for fn in _MCP_TOOL_REGISTRY}
 
         rendered = {}
         for prompt in prompts:
@@ -62,10 +68,10 @@ async def test_mcp_prompts(profile: str) -> None:
             ):
                 assert phrase in text.lower()
             refs = set(re.findall(r"\bpoe2_\w+", text))
-            assert refs <= tools, refs - tools
+            assert refs <= reachable, refs - reachable
+            assert ("poe2_module" in refs) == (profile == "core")
             assert _TOOLS[name] | {"poe2_status"} <= refs
-            if profile == "full":
-                assert _FULL_TOOLS[name] <= refs
+            assert _FULL_TOOLS[name] <= refs
 
         assert "poe2_pob_audit(full=true)" in rendered["build_review"]
         assert "defense_layers" in rendered["build_review"]

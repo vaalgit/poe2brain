@@ -8,7 +8,7 @@
 
 > **零手写 JSON（推荐）：** 在 `poe2brain` 目录直接运行一键配置命令，自动填入 `uv` 绝对路径（根治 Windows GUI 找不到 `uv` 报错），省去手改 JSON：
 > ```bash
-> # Cherry Studio + DeepSeek/豆包/Qwen（精简 22 核心工具并自动复制到剪贴板，去软件里「从 JSON 导入」粘贴即可）
+> # Cherry Studio + DeepSeek/豆包/Qwen（精简 6 核心工具并自动复制到剪贴板，去软件里「从 JSON 导入」粘贴即可）
 > uv run poe2 setup-mcp --client cherry --profile core --copy
 > # Trae / Cursor / Claude Code / Codex 自动写入配置文件
 > uv run poe2 setup-mcp --client trae --profile core
@@ -25,9 +25,21 @@
 claude mcp add poe2brain -- uv --directory /ABSOLUTE/PATH/TO/poe2brain run poe2brain-mcp
 ```
 
+### 按需调用
+
+`poe2brain-mcp --profile core|full` 优先于 `POE2BRAIN_MCP_PROFILE`，默认选择 `core`。修改后重启客户端。使用 `poe2_module` 时依次传入以下参数。已知模块和参数时可以直接调用。
+
+```jsonl
+{"action":"list"}
+{"action":"describe","module":"knowledge"}
+{"action":"call","module":"knowledge","tool":"poe2_inspect_gem","args":{"name":"Spark"}}
+```
+
+模块包括 `knowledge`、`pob`、`trade`、`crafting`、`ninja` 和 `filter`。首次设置区服请通过 `knowledge` 调用 `poe2_init`。
+
 ### Cursor
 1. 打开 **Settings → Tools & MCP → Add new global MCP server**（或编辑 `~/.cursor/mcp.json`）。
-2. 粘贴以下配置并保存，刷新工具列表看到 **61 个 `poe2_*` 工具**（使用 `--profile core` 时为 22 个核心工具） 即成功：
+2. 粘贴以下配置并保存，刷新工具列表看到 6 个工具即成功。要直接显示 **64 个 `poe2_*` 工具**，在参数末尾加上 `"--profile", "full"`：
 
 ```json
 {
@@ -41,7 +53,7 @@ claude mcp add poe2brain -- uv --directory /ABSOLUTE/PATH/TO/poe2brain run poe2b
 ```
 
 ### Antigravity
-仓库自带完整的 `plugin.json`、`.agents/mcp_config.json` 与 `.agents/skills/poe2brain/SKILL.md`，直接在 Antigravity 打开 `poe2brain` 工作区或安装为本地插件即可自动加载全部 61 个工具与防幻觉规则。
+仓库自带完整的 `plugin.json`、`.agents/mcp_config.json` 与 `.agents/skills/poe2brain/SKILL.md`，直接在 Antigravity 打开 `poe2brain` 工作区或安装为本地插件即可使用全部 64 个工具。默认展示 6 个入口，其他工具按需调用。
 
 ### Cherry Studio / Cline / 通用 MCP 客户端
 - **类型 (Type):** `STDIO`

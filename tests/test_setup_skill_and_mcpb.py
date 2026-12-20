@@ -123,6 +123,7 @@ def test_build_mcpb_bundle_deterministic_and_valid(tmp_path: Path) -> None:
 
     assert manifest["manifest_version"] == MCPB_MANIFEST_VERSION
     assert manifest["name"] == "poe2brain"
+    assert manifest["user_config"]["mcp_profile"]["default"] == "core"
     assert manifest["version"] == version
     assert manifest["license"] == "GPL-3.0-only"
     server = manifest["server"]

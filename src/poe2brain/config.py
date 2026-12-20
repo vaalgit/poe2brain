@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -16,7 +17,7 @@ from poe2brain import __version__
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 _PACKAGE_DATA_DIR: Path = Path(__file__).resolve().parent / "_data"
 _DEV_DATA_DIR: Path = REPO_ROOT / "data"
-BUNDLED_DATA_DIR: Path = _DEV_DATA_DIR if _DEV_DATA_DIR.is_dir() else _PACKAGE_DATA_DIR
+BUNDLED_DATA_DIR: Path = _PACKAGE_DATA_DIR if _PACKAGE_DATA_DIR.is_dir() else _DEV_DATA_DIR
 
 _GAMEDATA_DB_VERSION_RE = re.compile(r"^poe2_(\d+(?:\.\d+)*)\.sqlite$")
 
@@ -75,17 +76,18 @@ def get_gamedata_patch(db_path: Path | None = None) -> str:
 
 
 DEFAULT_PATCH: str = "1.0.0"
-DEFAULT_LEAGUE: str = os.environ.get("POE2BRAIN_LEAGUE", "Conquerors of Wraeclast")
+CURRENT_LEAGUE = "Conquerors of Wraeclast"
+CN_LEAGUE = "瓦尔克拉斯征服者"
+DEFAULT_LEAGUE: str = os.environ.get("POE2BRAIN_LEAGUE", CURRENT_LEAGUE)
 POE2_PATCH: str = get_gamedata_patch()
 
 
-def normalize_league_name(league: str | None) -> str:
+def normalize_league_name(league: str | None, *, base: str = DEFAULT_LEAGUE) -> str:
     """Normalize English/Chinese SC, HC, SSF, and HCSSF league shorthands."""
     raw = (league or DEFAULT_LEAGUE).strip()
     if not raw:
         return DEFAULT_LEAGUE
     low = re.sub(r"\s+", " ", raw.lower())
-    base = DEFAULT_LEAGUE
     if low in (
         "sc",
         "softcore",
@@ -93,7 +95,7 @@ def normalize_league_name(league: str | None) -> str:
         "普通",
         "赛季",
         "当前赛季",
-        "瓦尔克拉斯征服者",
+        CN_LEAGUE,
         "征服者",
     ):
         return base
@@ -105,7 +107,7 @@ def normalize_league_name(league: str | None) -> str:
         "专家服",
         "专家模式",
         "專家",
-        "瓦尔克拉斯征服者（专家）",
+        f"{CN_LEAGUE}（专家）",
         "专家 瓦尔克拉斯征服者",
         "专家 征服者",
     ):
@@ -126,6 +128,8 @@ def normalize_league_name(league: str | None) -> str:
     if low in ("hardcore", "hardcore standard", "hc standard", "永久专家", "永久（专家）"):
         return "Hardcore"
     return raw
+
+
 CONTACT_EMAIL: str = "lifan.builds@gmail.com"
 REPO_URL: str = "https://github.com/lifan-builds/poe2brain"
 CN_REPO_URL: str = "https://gitcode.com/lifan-builds/poe2brain"
@@ -152,7 +156,7 @@ DEFAULT_MARKET_SNAPSHOT_MANIFEST_URL: str = (
 
 LUAJIT_COMMIT: str = "2460b3ff93a1c955de3d62cfc825de7d68dc272e"
 LUAUTF8_VERSION: str = "0.1.6"
-POB2_PINNED_COMMIT: str = "868135ae474ee4014a32e3bd6a4a1d7a6e1ad4e9"
+POB2_PINNED_COMMIT: str = "01b8050f86f9bb5ec4680b0e27106b343ed95b48"
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +218,7 @@ class GameRealm(StrEnum):
     CN = "cn"
 
 
+realm_override: ContextVar[GameRealm | None] = ContextVar("realm_override", default=None)
 CN_MARKET_URL = "https://poe.game.qq.com/trade2"
 CN_CONVERTER_URL = "https://poe2db.tw/cn/account"
 CN_IMPORT_HELP = (
@@ -223,16 +228,35 @@ CN_IMPORT_HELP = (
 )
 CN_FILTER_DIR_HELP = "请用 --install-dir 指定国服客户端设置中打开的过滤器目录。"
 CN_MARKET_HELP = (
-    f"请在国服市集 {CN_MARKET_URL} 查看报价，用 poe2 trade parse 解析复制的装备，"
+    f"国服市集需登录，请在浏览器打开 {CN_MARKET_URL} 查看报价。用 poe2 trade parse 解析复制的装备，"
     "或用 poe2 pob eval-item 对比装备。"
 )
 
 
 def get_game_realm() -> GameRealm | None:
+    if override := realm_override.get():
+        return override
+    if value := os.environ.get("POE2_REALM", "").strip():
+        return GameRealm(value.lower())
     try:
         return GameRealm((get_cache_dir() / "realm").read_text(encoding="utf-8").strip())
     except FileNotFoundError:
         return None
+
+
+def trade_league(league: str) -> str:
+    if get_game_realm() != GameRealm.CN:
+        return normalize_league_name(league)
+    normalized = normalize_league_name(league, base=CURRENT_LEAGUE)
+    leagues = {
+        CURRENT_LEAGUE: CN_LEAGUE,
+        f"HC {CURRENT_LEAGUE}": f"{CN_LEAGUE}（专家）",
+        "Standard": "永久",
+        "Hardcore": "永久（专家）",
+    }
+    if normalized not in leagues:
+        raise ValueError(f"国服市集没有赛季 {league!r}，可选 {'、'.join(leagues.values())}")
+    return leagues[normalized]
 
 
 def set_game_realm(realm: GameRealm) -> None:
@@ -305,8 +329,16 @@ def set_preferred_language(lang: str) -> LanguageCode:
 
 
 class RealmUnavailableError(ValueError):
-    def __init__(self, feature: str, hint: str) -> None:
-        super().__init__(f"{feature} currently uses international realm data. 当前选择为国服。")
+    def __init__(
+        self, feature: str, hint: str, *, trade_url: str | None = None, league: str | None = None
+    ) -> None:
+        self.trade_url = trade_url
+        self.league = league
+        super().__init__(
+            "腾讯市集需要登录，无法自动获取国服报价。"
+            if trade_url
+            else f"{feature} currently uses international realm data. 当前选择为国服。"
+        )
         self.hint = hint
 
 

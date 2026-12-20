@@ -50,6 +50,14 @@ return function(ctx)
 		"EffectiveLootRarityMod",
 	}
 
+	local function isCountableWeaponSetNode(node)
+		return type(node) == "table"
+			and node.type ~= "ClassStart"
+			and node.type ~= "AscendClassStart"
+			and not node.isFreeAllocate
+			and not node.ascendancyName
+	end
+
 	local function computeWeaponSet2Flags(build)
 		if type(build) ~= "table" then
 			return false, false
@@ -125,7 +133,7 @@ return function(ctx)
 			end
 			if not hasWs2TreeOverrides and type(spec.allocNodes) == "table" then
 				for _, node in pairs(spec.allocNodes) do
-					if type(node) == "table" and (node.allocMode == 2 or node.allocMode == 3) then
+					if isCountableWeaponSetNode(node) and (node.allocMode == 2 or node.allocMode == 3) then
 						hasWs2TreeOverrides = true
 						break
 					end
@@ -152,6 +160,8 @@ return function(ctx)
 				res.CalculatedSkillName = env.player.mainSkill.activeEffect.grantedEffect.name
 			end
 			res.CalculatedWeaponSet = env.weaponSet
+			res.BleedImmune = env.modDB:Flag(nil, "BleedImmune")
+			res.PoisonImmune = env.modDB:Flag(nil, "PoisonImmune")
 			res.SpiritCalculated = env.weaponSet ~= nil and type(out.Spirit) == "number"
 				and type(out.SpiritReserved) == "number" and type(out.SpiritUnreserved) == "number"
 		end
@@ -268,10 +278,19 @@ return function(ctx)
 	local function extractCharacterInfo()
 		local build = ctx.build
 		local spec = build.spec
-		local usedPoints, ascUsedPoints = 0, 0
+		local usedPoints, ascUsedPoints, ws1Used, ws2Used, ws3Used = 0, 0, 0, 0, 0
 		if spec and spec.CountAllocNodes then
-			usedPoints, ascUsedPoints = spec:CountAllocNodes()
+			local rawUsed, rawAsc, _, _, c1, c2, c3 = spec:CountAllocNodes()
+			usedPoints = tonumber(rawUsed) or 0
+			ascUsedPoints = tonumber(rawAsc) or 0
+			ws1Used = tonumber(c1) or 0
+			ws2Used = tonumber(c2) or 0
+			ws3Used = tonumber(c3) or 0
 		end
+		-- Mirror PoB2 Build.lua EstimatePlayerProgress(): weapon-set passives share one pool,
+		-- so only the largest set costs net passive points.
+		local wsShared = (ws1Used + ws2Used + ws3Used) - math.max(ws1Used, ws2Used, ws3Used)
+		local netPassivePointsUsed = math.max(0, usedPoints - wsShared)
 		local lvl = math.max(1, math.min(100, math.floor(tonumber(build.characterLevel) or 1)))
 		local respecTbl = (data and data.goldRespecPrices) or (build.data and build.data.goldRespecPrices) or {}
 		local goldPerPt = tonumber(respecTbl[lvl]) or 0
@@ -283,8 +302,8 @@ return function(ctx)
 			ascendClassId = spec and spec.curAscendClassId or 0,
 			ascendancyName = spec and spec.curAscendClassName or "None",
 			treeVersion = spec and spec.treeVersion or latestTreeVersion,
-			passivePointsUsed = usedPoints or 0,
-			ascendancyPointsUsed = ascUsedPoints or 0,
+			passivePointsUsed = netPassivePointsUsed,
+			ascendancyPointsUsed = ascUsedPoints,
 			goldRespecPerPoint = goldPerPt,
 			ascendancyRespecPerPoint = goldPerPt * 5,
 		}
@@ -292,17 +311,28 @@ return function(ctx)
 
 	local function extractTreeInfo()
 		local spec = ctx.build.spec
-		local allocIds, alternateStarts = {}, {}
+		local allocIds, alternateStarts, freeIds = {}, {}, {}
+		local jewelSocketIds = {}
 		local ws1Ids = {}
 		local ws2Ids = {}
 		local ws3Ids = {}
 		local notables = {}
 		local keystones = {}
 		local ascendancyNodes = {}
+		local variantOverrides = {}
 		if spec and spec.allocNodes then
 			for nodeId, node in pairs(spec.allocNodes) do
 				if type(nodeId) == "number" then
 					allocIds[#allocIds + 1] = nodeId
+					-- Exclusions used by the pinned PoB2 TreeTab refund tooltip + free Master at Arms nodes.
+					if nodeId >= 65536 or node.type == "ClassStart" or node.type == "AscendClassStart"
+						or node.isFreeAllocate
+						or (spec.tree.clusterNodeMap[node.dn] and not node.isKeystone and not node.isJewelSocket) then
+						freeIds[#freeIds + 1] = nodeId
+					end
+					if node.isJewelSocket then
+						jewelSocketIds[#jewelSocketIds + 1] = nodeId
+					end
 					local jewel = spec:GetJewel(spec.jewels[nodeId])
 					local class = jewel and jewel.jewelData.alternateClassStart
 					local startId = class and spec.tree.classStartNodeNameMap[class]
@@ -323,10 +353,18 @@ return function(ctx)
 						stats = node.sd or {},
 						weaponSet = mode,
 					}
-					if node.isMultipleChoiceVariant then
+					local hashOv = spec.hashOverrides and spec.hashOverrides[nodeId]
+					local effId = node.variantEffectId or (hashOv and hashOv.variantEffectId)
+					if node.isMultipleChoiceVariant or effId ~= nil then
 						entry.isMultipleChoiceVariant = true
-						if node.variantEffectId ~= nil then
-							entry.variantEffectId = node.variantEffectId
+						if effId ~= nil then
+							entry.variantEffectId = effId
+							variantOverrides[#variantOverrides + 1] = {
+								nodeId = nodeId,
+								effectId = effId,
+								name = node.dn or "",
+								stringId = node.stringId or dkjson.null,
+							}
 						end
 					end
 					if node.ascendancyName then
@@ -342,6 +380,8 @@ return function(ctx)
 			end
 		end
 		table.sort(allocIds)
+		table.sort(jewelSocketIds)
+		table.sort(freeIds)
 		table.sort(alternateStarts)
 		table.sort(ws1Ids)
 		table.sort(ws2Ids)
@@ -349,10 +389,13 @@ return function(ctx)
 		table.sort(notables, function(a, b) return a.id < b.id end)
 		table.sort(keystones, function(a, b) return a.id < b.id end)
 		table.sort(ascendancyNodes, function(a, b) return a.id < b.id end)
+		table.sort(variantOverrides, function(a, b) return a.nodeId < b.nodeId end)
 		return {
 			treeVersion = spec and spec.treeVersion or latestTreeVersion,
 			allocatedCount = #allocIds,
 			allocatedNodeIds = allocIds,
+			allocatedJewelSocketIds = jewelSocketIds,
+			nonRefundableNodeIds = freeIds,
 			alternateClassStartNodeIds = alternateStarts,
 			weaponSet1NodeIds = ws1Ids,
 			weaponSet2NodeIds = ws2Ids,
@@ -360,6 +403,7 @@ return function(ctx)
 			notables = notables,
 			keystones = keystones,
 			ascendancyNodes = ascendancyNodes,
+			variantOverrides = variantOverrides,
 		}
 	end
 
@@ -393,14 +437,23 @@ return function(ctx)
 					runeSockets = item.itemSocketCount or 0,
 					runes = runesList,
 				}
+				if slotName == "Helmet" and item.armourData then
+					entry.armour = item:GetArmourDataValue("Armour", build.characterLevel)
+					entry.evasion = item:GetArmourDataValue("Evasion", build.characterLevel)
+				end
 				if includeRaw then
 					entry.raw = item:BuildRaw()
 					-- Follow Item:BuildRaw order. Multi-line mods cannot be ablated one line at a time.
 					local index = 0
+					local activeModLines = {}
 					for _, group in ipairs({ item.runeModLines, item.enchantModLines,
 						item.classRequirementModLines, item.implicitModLines, item.explicitModLines }) do
 						for _, mod in ipairs(group) do
 							local _, breaks = mod.line:gsub("\n", "")
+							local isActive = (not mod.disabled) and item:CheckModLineVariant(mod)
+							if isActive and type(mod.line) == "string" and mod.line ~= "" then
+								activeModLines[#activeModLines + 1] = mod.line
+							end
 							if breaks > 0 or mod.extra or mod.disabled or not item:CheckModLineVariant(mod) then
 								entry.unmodeledLines = entry.unmodeledLines or {}
 								for n = index + 1, index + breaks + 1 do
@@ -413,6 +466,7 @@ return function(ctx)
 							index = index + breaks + 1
 						end
 					end
+					entry.activeModLines = activeModLines
 				end
 				equipped[#equipped + 1] = entry
 			end
@@ -474,16 +528,32 @@ return function(ctx)
 
 	local function extractConfigInfo()
 		local build = ctx.build
-		local input = {}
+		local input, invalidFlaskInputs = {}, {}
 		for k, v in pairs(build.configTab.input or {}) do
 			if k ~= "customMods" and v ~= nil then
 				input[k] = v
+				if k:lower():find("flask", 1, true) and not ctx.configMetaByVar[k] then
+					invalidFlaskInputs[#invalidFlaskInputs + 1] = k
+				end
+			end
+		end
+		table.sort(invalidFlaskInputs)
+		local customMods, unparsed = ctx.getActiveCustomModsText(), {}
+		for line in customMods:gmatch("[^\r\n]+") do
+			local trimmed = StripEscapes(line):match("^%s*(.-)%s*$")
+			if trimmed ~= "" then
+				local mods, extra = modLib.parseMod(trimmed)
+				if not mods or extra then
+					unparsed[#unparsed + 1] = trimmed
+				end
 			end
 		end
 		local quests, unselected = extractQuestRewardsInfo()
 		return {
 			input = ctx.jsonObj(input),
-			customMods = ctx.getActiveCustomModsText(),
+			customMods = customMods,
+			invalidFlaskInputs = invalidFlaskInputs,
+			unparsedCustomMods = unparsed,
 			questRewards = quests,
 			unselectedQuestRewards = unselected,
 			campaignRewardWarning = build.configTab.campaignRewardWarning,
@@ -551,26 +621,14 @@ return function(ctx)
 		end
 
 		local activeSet = ctx.getActiveWeaponSet(build)
-		local unparsedBondedSkillQual = 0
 		for _, slot in ipairs((build.itemsTab and build.itemsTab.orderedSlots) or {}) do
 			local sName = tostring(slot.slotName or "")
 			local inactiveWeapon = ctx.isInactiveWeaponSlot(sName, activeSet)
 			if not inactiveWeapon and (slot.selItemId or 0) ~= 0 then
 				local item = build.itemsTab.items[slot.selItemId]
 				if item and item.raw then
-					local rawStr = tostring(item.raw)
-					local unlocksIdolBonded = rawStr:lower():find("idols socketed in this item gain the benefits of their bonded modifiers", 1, true) ~= nil
-					local skipFoxBodySelfBonded = (sName == "Body Armour")
-						and (ctx.isPatch10OverlayActive and ctx.isPatch10OverlayActive(build))
-						and rawStr:lower():find("fox idol", 1, true) ~= nil
-					for ln in rawStr:gmatch("[^\r\n]+") do
+					for ln in tostring(item.raw):gmatch("[^\r\n]+") do
 						accumulateLine(ln)
-						if unlocksIdolBonded and not skipFoxBodySelfBonded then
-							local bq = ln:lower():match("bonded:%s*%+(%d+)%%%s+to quality of all skills")
-							if bq then
-								unparsedBondedSkillQual = unparsedBondedSkillQual + (tonumber(bq) or 0)
-							end
-						end
 					end
 				end
 			end
@@ -587,7 +645,7 @@ return function(ctx)
 			if not actSkill or not actSkill.activeEffect then return 0 end
 			local bonus = 0
 			local ge = actSkill.activeEffect.grantedEffect
-			local qual = safeNum(actSkill.activeEffect.quality, 0) + unparsedBondedSkillQual
+			local qual = safeNum(actSkill.activeEffect.quality, 0)
 			if ge then
 				for _, qrow in ipairs(ge.qualityStats or {}) do
 					if qrow[1] == "charge_skip_consume_chance_%" or (kindLow ~= "" and qrow[1] == ("base_" .. kindLow .. "_charge_skip_consume_chance_%")) then
@@ -793,7 +851,7 @@ return function(ctx)
 		return true
 	end
 
-	local function unparsedBuildModifiers()
+	local function unparsedBuildModifiers(unparsedCustomMods)
 		local build = ctx.build
 		local lines = {}
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
@@ -824,22 +882,13 @@ return function(ctx)
 				lines[#lines + 1] = {source = "Runic Meridian Tattoo (1.0 Socket-Bound)", line = warnTxt}
 			end
 		end
-		for line in ctx.getActiveCustomModsText():gmatch("[^\r\n]+") do
-			local trimmed = StripEscapes(line):match("^%s*(.-)%s*$")
-			if trimmed ~= "" then
-				local mods, extra = modLib.parseMod(trimmed)
-				if not mods or extra then
-					lines[#lines + 1] = {source = "Custom modifiers", line = trimmed}
-				end
-			end
+		for _, line in ipairs(unparsedCustomMods) do
+			lines[#lines + 1] = {source = "Custom modifiers", line = line}
 		end
 		return lines
 	end
 
-	local function evalCalculatorBuildStats()
-		checkParentAlive()
-		local build = ctx.build
-		local env = build.calcsTab.calcs.buildOutput(build, "CALCULATOR")
+	local function calculatorStats(env)
 		local out = (env and env.player and env.player.output) or {}
 		out.EnergyShieldProtectsMana = (env and env.modDB and type(env.modDB.Flag) == "function")
 			and env.modDB:Flag(nil, "EnergyShieldProtectsMana")
@@ -852,6 +901,12 @@ return function(ctx)
 			end
 		end
 		return extractStatsTable(out, nil, env)
+	end
+
+	local function evalCalculatorBuildStats()
+		checkParentAlive()
+		local build = ctx.build
+		return calculatorStats(build.calcsTab.calcs.buildOutput(build, "CALCULATOR"))
 	end
 
 	local function computeWeaponSwapInfo(curStats)
@@ -973,6 +1028,13 @@ return function(ctx)
 			items = extractItemsInfo(params and params.includeItemRaw == true),
 			config = extractConfigInfo(),
 		}
+		if params and params.includeLockedNodes then
+			local locked = {}
+			for id, node in pairs(ctx.build.spec.nodes) do
+				if ctx.lockedReason(ctx.build.spec, node) then locked[#locked + 1] = id end
+			end
+			out.tree.lockedNodeIds = locked
+		end
 		if params and params.includeWeaponSwap == true then
 			out.weaponSwap = computeWeaponSwapInfo(statsOut)
 		end
@@ -1316,7 +1378,8 @@ return function(ctx)
 		local restoreOriginalState = dewaterState.restore
 
 		local rawStats = extractStatsTable()
-		local unparsed = unparsedBuildModifiers()
+		local configInfo = extractConfigInfo()
+		local unparsed = unparsedBuildModifiers(configInfo.unparsedCustomMods)
 		local rawEffDps = rawStats.EffectiveDPS
 		local rawEhp = rawStats.TotalEHP
 
@@ -1325,14 +1388,35 @@ return function(ctx)
 				build, origInput, rawStats, keepSet, enforcePinnacle
 			)
 
-			-- Evaluate marginal impact of each active culprit via single CALCULATOR pass (no OnFrame!)
+			-- buildOutput constructs a second environment for Full DPS. Config and
+			-- flask toggles cannot add a skill group to an empty Full DPS selection.
+			local hasFullDps = false
+			for _, group in ipairs(build.skillsTab.socketGroupList) do
+				if group.includeInFullDPS then hasFullDps = true; break end
+			end
+			local function dewaterStats()
+				local calcs = build.calcsTab.calcs
+				local env
+				if hasFullDps then
+					env = calcs.buildOutput(build, "CALCULATOR")
+				else
+					env = calcs.initEnv(build, "CALCULATOR")
+					calcs.perform(env)
+				end
+				return calculatorStats(env), env
+			end
+
 			local culprits = {}
+			local sustainableStats, sustainableEnv
 			for _, act in ipairs(actions) do
 				checkParentAlive()
 				resetStateTablesOnly()
 				act.apply()
 				ctx.build.configTab:BuildModList()
-				local stepStats = evalCalculatorBuildStats()
+				local stepStats, stepEnv = dewaterStats()
+				if #actions == 1 then
+					sustainableStats, sustainableEnv = stepStats, stepEnv
+				end
 				local stepDps = stepStats.EffectiveDPS
 				local stepEhp = stepStats.TotalEHP
 				local dpsDropPct = rawEffDps > 0 and ((rawEffDps - stepDps) / rawEffDps * 100.0) or 0.0
@@ -1370,12 +1454,12 @@ return function(ctx)
 				act.apply()
 			end
 			ctx.build.configTab:BuildModList()
-			local sustainableStats
 			if applyDewater then
 				ctx.refreshBuild()
 				sustainableStats = extractStatsTable()
-			else
-				sustainableStats = evalCalculatorBuildStats()
+				sustainableEnv = nil
+			elseif not sustainableStats then
+				sustainableStats, sustainableEnv = dewaterStats()
 			end
 
 			-- Evaluate alternate Weapon Set (Weapon Swap safety check) when swap weapons or passives exist
@@ -1470,7 +1554,7 @@ return function(ctx)
 			local activeSkillTelemetry = nil
 			local buffProvenance = {}
 			pcall(function()
-				local env = curBuild.calcsTab.calcs.buildOutput(curBuild, "CALCULATOR")
+				local env = sustainableEnv or curBuild.calcsTab.calcs.buildOutput(curBuild, "CALCULATOR")
 				local out = env and env.player and env.player.output or {}
 				local ms = env and env.player and env.player.mainSkill or nil
 				local ge = ms and ms.activeEffect and ms.activeEffect.grantedEffect or nil
@@ -1623,7 +1707,7 @@ return function(ctx)
 		local totalDpsInflationPct = sustDps > 0 and ((rawEffDps - sustDps) / sustDps * 100.0) or 0.0
 		local totalEhpInflationPct = sustEhp > 0 and ((rawEhp - sustEhp) / sustEhp * 100.0) or 0.0
 
-		local _, unselectedQuestRewards = extractQuestRewardsInfo()
+		local unselectedQuestRewards = configInfo.unselectedQuestRewards
 
 		return {
 			slot = slotName,
@@ -1632,7 +1716,8 @@ return function(ctx)
 			character = extractCharacterInfo(),
 			skills = ctx.extractSkillsInfo(),
 			tree = extractTreeInfo(),
-			items = extractItemsInfo(false),
+			items = extractItemsInfo(true),
+			config = configInfo,
 			unselectedQuestRewards = unselectedQuestRewards,
 			rawStats = rawStats,
 			configuredBoss = origInput.enemyIsBoss or "None",

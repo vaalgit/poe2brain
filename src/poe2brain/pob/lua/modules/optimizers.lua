@@ -15,8 +15,67 @@ return function(ctx)
 	local stripPobColorCodes = ctx.stripPobColorCodes
 	local checkParentAlive = ctx.checkParentAlive
 
-	local function buildStatComparisonFromBefore(baseOut, before, newOut)
-		local after = ctx.extractStatsTable(newOut)
+	-- Native pathfinding checks access, but direct calculator overrides and
+	-- disconnected allocations bypass it. Use the loaded spec for both.
+	local function lockedReason(spec, node, changed)
+		local function allocated(id)
+			if changed and changed[id] ~= nil then return changed[id] end
+			return spec.allocNodes[id] ~= nil
+		end
+		local rule = node.unlockConstraint
+		if rule then
+			if rule.ascendancy and rule.ascendancy ~= spec.curAscendClassName then
+				return "requires " .. rule.ascendancy .. " ascendancy"
+			end
+			for _, id in ipairs(rule.nodes) do
+				if not allocated(id) then return "requires passive " .. id end
+			end
+		end
+		local variant = node.variantRequirement
+		if variant then
+			local override = spec.hashOverrides[variant.nodeId]
+			if not variant.effectId or not allocated(variant.nodeId) or not override
+				or override.variantEffectId ~= variant.effectId then
+				return "requires matching variant of passive " .. variant.nodeId
+			end
+		end
+	end
+	ctx.lockedReason = lockedReason
+
+	-- Validate the whole request before touching the slot or its undo stack.
+	function ctx.orderPassives(spec, additions, removals)
+		local changed, pending, ordered = {}, {}, {}
+		for _, id in ipairs(removals or {}) do changed[tonumber(id)] = false end
+		for _, raw in ipairs(additions) do
+			local id = tonumber(raw)
+			if not id or not spec.nodes[id] then error("Unknown passive nodeId " .. tostring(raw), 0) end
+			pending[id] = true
+		end
+		local function visit(id)
+			local node = spec.nodes[id]
+			pending[id] = nil
+			local rule = node.unlockConstraint
+			if rule then
+				for _, parent in ipairs(rule.nodes) do
+					if pending[parent] then visit(parent) end
+				end
+			end
+			local variant = node.variantRequirement
+			if variant and pending[variant.nodeId] then visit(variant.nodeId) end
+			local reason = lockedReason(spec, node, changed)
+			if reason then error("Passive " .. id .. " " .. reason, 0) end
+			ordered[#ordered + 1] = id
+			changed[id] = true
+		end
+		for _, raw in ipairs(additions) do
+			local id = tonumber(raw)
+			if pending[id] then visit(id) end
+		end
+		return ordered
+	end
+
+	local function buildStatComparisonFromBefore(baseOut, before, newOut, extraFields)
+		local after = ctx.extractStatsTable(newOut, extraFields)
 
 		local function pct(beforeVal, afterVal)
 			if beforeVal <= 0 then
@@ -60,8 +119,8 @@ return function(ctx)
 		}
 	end
 
-	local function buildStatComparison(baseOut, newOut)
-		return buildStatComparisonFromBefore(baseOut, ctx.extractStatsTable(baseOut), newOut)
+	local function buildStatComparison(baseOut, newOut, extraFields)
+		return buildStatComparisonFromBefore(baseOut, ctx.extractStatsTable(baseOut, extraFields), newOut, extraFields)
 	end
 
 	local function extractScalarStat(out, statName)
@@ -556,7 +615,7 @@ return function(ctx)
 					baseEnv.enemy.modDB = cEDB
 					baseEnv.enemyDB = cEDB
 					baseEnv.player.output = tmpOut
-					baseEnv.enemy.output = (cEDB == origEMDB) and origEOut or shallowCopyTable(origEOutCopy)
+					baseEnv.enemy.output = shallowCopyTable(origEOutCopy)
 					ms.baseSkillModList.parent = cDB
 					ms.skillModList = new("ModList"):ModList(ms.baseSkillModList)
 					origOffence(baseEnv, baseEnv.player, ms)
@@ -691,8 +750,17 @@ return function(ctx)
 		local calc, base = ctx.build.calcsTab:GetMiscCalculator()
 		if weaponSet then base = calc({ weaponSet = weaponSet }, false) end
 		local results = {}
-		local function evaluate(name)
-			local raw = ctx.uniqueText[name]
+		local function lookupUniqueRaw(name, baseType)
+			if type(baseType) == "string" and baseType ~= "" then
+				local compKey = name .. "|" .. baseType
+				local compositeHit = (ctx.uniqueTextByComposite and ctx.uniqueTextByComposite[compKey])
+					or (ctx.uniqueText and ctx.uniqueText[compKey])
+				if compositeHit then return compositeHit end
+			end
+			return ctx.uniqueText and ctx.uniqueText[name] or nil
+		end
+		local function evaluate(name, baseType)
+			local raw = lookupUniqueRaw(name, baseType)
 			if not raw then return { error = "missing_template" } end
 			local item = new("Item"):Item(raw, "UNIQUE", true)
 			if not item.base then return { error = "unknown_base" } end
@@ -702,10 +770,22 @@ return function(ctx)
 			local out = calc({ repSlotName = target, repItem = item, weaponSet = weaponSet }, false)
 			return { after = selectedStats(out, params.fields) }
 		end
-		for _, name in ipairs(params.names) do
+		local items = params.candidates or params.names or {}
+		for _, entry in ipairs(items) do
 			checkParentAlive()
-			local ok, row = pcall(evaluate, name)
-			results[name] = ok and row or { error = "calculation_failed" }
+			local name, baseType, resKey
+			if type(entry) == "table" then
+				name = tostring(entry.name or "")
+				baseType = type(entry.baseType) == "string" and entry.baseType or nil
+				resKey = (type(entry.key) == "string" and entry.key ~= "") and entry.key
+					or (baseType and (name .. "|" .. baseType) or name)
+			else
+				name = tostring(entry or "")
+				baseType = nil
+				resKey = name
+			end
+			local ok, row = pcall(evaluate, name, baseType)
+			results[resKey] = ok and row or { error = "calculation_failed" }
 		end
 		return { before = selectedStats(base, params.fields), results = results }
 	end
@@ -1049,7 +1129,12 @@ return function(ctx)
 					end
 				end
 			end
-			local excludeRemoved10 = overlayActive and not (params and params.includeRemoved10 == true)
+			-- Enforce REMOVED_SUPPORTS_1_0 on native PoB2 v0.26.0+ OR active 1.0 overlay
+			-- (respecting explicit overlay="off" on legacy 0.5 PoB2), unless caller opts in.
+			local isNativePatch10 = (ctx.hasNative10Data == true)
+			local includeUnobtainable = (params and params.includeUnobtainable == true)
+				or (params and params.includeRemoved10 == true)
+			local excludeRemoved10 = (overlayActive or isNativePatch10) and not includeUnobtainable
 			local removed10Map = (excludeRemoved10 and ctx.REMOVED_SUPPORTS_1_0) or nil
 			local excludedRemoved10Count = 0
 			local warnings = {}
@@ -1132,16 +1217,53 @@ return function(ctx)
 
 			local query = params.checkSupport and params.checkSupport:lower():match("^%s*(.-)%s*$")
 			local checkedGem, checkedUnavailable
+			local rawPartIndex = params and params.partIndex ~= nil and tonumber(params.partIndex) or nil
+			local filterPartIndex = (rawPartIndex and rawPartIndex >= 1) and math.floor(rawPartIndex) or nil
+			local rawOnlyPart = params and params.onlyPart ~= nil and tonumber(params.onlyPart) or nil
+			local filterOnlyPart = (rawOnlyPart and rawOnlyPart >= 1) and math.floor(rawOnlyPart) or nil
+			local rawExcludePart = params and params.excludePart ~= nil and tonumber(params.excludePart) or nil
+			local filterExcludePart = (rawExcludePart and rawExcludePart >= 1) and math.floor(rawExcludePart) or nil
+
+			local selectedParts = {}
+			for _, skill in ipairs(group.displaySkillList) do
+				if skill.activeEffect.srcInstance == activeSkill.activeEffect.srcInstance then
+					selectedParts[#selectedParts + 1] = skill
+				end
+			end
+
 			-- A trap throw and its triggered hit share one gem. A cooldown
 			-- support can apply to the throw even when the hit is selected.
 			local function supportsSelectedGem(effect)
-				for _, skill in ipairs(group.displaySkillList) do
-					if skill.activeEffect.srcInstance == activeSkill.activeEffect.srcInstance
-						and calcLib.canGrantedEffectSupportActiveSkill(effect, skill) then
-						return true
+				local anyMatched = false
+				local onlyMatched = (filterOnlyPart ~= nil)
+				local partMatched = (filterPartIndex == nil)
+				for partIdx, skill in ipairs(selectedParts) do
+					local okPart = calcLib.canGrantedEffectSupportActiveSkill(effect, skill)
+					if okPart then
+						anyMatched = true
+						if filterExcludePart and partIdx == filterExcludePart then
+							return false
+						end
+						if filterPartIndex and partIdx == filterPartIndex then
+							partMatched = true
+						end
+						if filterOnlyPart and partIdx ~= filterOnlyPart then
+							onlyMatched = false
+						end
+					elseif filterOnlyPart and partIdx == filterOnlyPart then
+						onlyMatched = false
 					end
 				end
-				return false
+				if not anyMatched then
+					return false
+				end
+				if filterPartIndex and not partMatched then
+					return false
+				end
+				if filterOnlyPart and not onlyMatched then
+					return false
+				end
+				return true
 			end
 
 			local function diagnoseSupport()
@@ -1194,18 +1316,23 @@ return function(ctx)
 			local supports = {}
 			for gemId, gemData in pairs(build.data.gems or {}) do
 				local ge = gemData.grantedEffect
-				if ge and ge.support and (not params.supportNames or params.supportNames[gemData.name]) then
+				local matches = query and (query == (gemData.name or ""):lower() or query == gemId:lower()
+					or query == (gemData.gameId or ""):lower())
+				if ge and ge.support and (not params.checkOnly or matches)
+					and (not params.supportNames or params.supportNames[gemData.name]) then
 					local isLineage = isLineageGem(gemData)
 					local sTier = tonumber(gemData.Tier) or 0
 					local isKalguuran = isKalguuranSupport(gemData)
-					local isUnavailable = (ge.legacy == true)
-						or (ge.hidden == true)
+					local isUnavailable = (ge.hidden == true)
 						or (ge.fromItem == true)
 						or (ge.fromTree == true)
-						or (sTier <= 0 and not isLineage and not isKalguuran)
+						or (
+							not includeUnobtainable
+							and ((ge.legacy == true) or (sTier <= 0 and not isLineage and not isKalguuran))
+						)
 					local gemNameLow = tostring(gemData.name or gemId):lower()
 					local gemIdLow = tostring(gemId):lower()
-					if query and (query == gemNameLow or query == gemIdLow or query == (gemData.gameId or ""):lower())
+					if matches
 						and (not checkedGem or not isUnavailable) then
 						checkedGem, checkedUnavailable = gemData, isUnavailable
 					end
@@ -1215,7 +1342,7 @@ return function(ctx)
 						excludedRemoved10Count = excludedRemoved10Count + 1
 					end
 					local conflictSkill = isLineage and lineageElsewhereById[gemId] or nil
-					local keep = (not isUnavailable) and (not excludedBy10) and (not excludedByCaller)
+					local keep = not params.checkOnly and (not isUnavailable) and (not excludedBy10) and (not excludedByCaller)
 					if keep and not includeLineage and isLineage then
 						keep = false
 					elseif keep and excludeLineageConflicts and conflictSkill ~= nil then
@@ -1254,6 +1381,8 @@ return function(ctx)
 			local baseManaCost = 0
 			local baseSpiritUnres = 0
 			local currentSupportImpacts = {}
+			local baselineVerified = true
+			local baselineDrift = {}
 
 			if rankByDps and #supports > 0 then
 				local calcs = build.calcsTab.calcs
@@ -1298,8 +1427,13 @@ return function(ctx)
 
 					local baseOut = override and (capturedBaseEnv and capturedBaseEnv.player and capturedBaseEnv.player.output or calcFunc(override, false)) or calcBase
 					local baseStats = ctx.extractStatsTable(baseOut)
-					local useFull = (override == nil) and (safeNum(baseStats.FullDPS, 0) > 0)
-					local baseDps = useFull and safeNum(baseStats.FullDPS, 0) or safeNum(baseStats.EffectiveDPS, 0)
+					local useFull = (override == nil) and (group.includeInFullDPS == true) and (safeNum(baseStats.FullDPS, 0) > 0)
+					-- EffectiveDPS includes other groups' FullDPS even when this group is excluded.
+					local function rankingDps(stats)
+						if useFull then return safeNum(stats.FullDPS, 0) end
+						return math.max(stats.PlayerSkillDPS, stats.MinionSkillDPS or 0)
+					end
+					local baseDps = rankingDps(baseStats)
 					baseDpsOut = baseDps
 					baseManaCost = safeNum(baseStats.ManaCost, 0)
 					baseSpiritUnres = safeNum(baseStats.SpiritUnreserved, 0)
@@ -1337,7 +1471,7 @@ return function(ctx)
 					local function matchesBaseSnapshot(out)
 						if not out then return false end
 						local pStats = ctx.extractStatsTable(out)
-						local pDps = useFull and safeNum(pStats.FullDPS, 0) or safeNum(pStats.EffectiveDPS, 0)
+						local pDps = rankingDps(pStats)
 						local dpsTol = math.max(1e-2, math.abs(baseDps) * 1e-6)
 						return math.abs(pDps - baseDps) <= dpsTol
 							and math.abs(safeNum(pStats.ManaCost, 0) - baseManaCost) <= 1e-2
@@ -1379,6 +1513,12 @@ return function(ctx)
 					local gemList = group.gemList
 					local savedDisplayGemList = group.displayGemList
 					local appendIdx = #gemList + 1
+					local preGemCount = #gemList
+					local preGemSnap = {}
+					for i = 1, preGemCount do
+						local gItem = gemList[i]
+						preGemSnap[i] = { gem = gItem, enabled = gItem and gItem.enabled }
+					end
 
 					-- Evaluate per-slot DPS contribution for currently socketed supports (also identifies weakest for --best-swap).
 					if supportOrdinal > 0 then
@@ -1403,7 +1543,7 @@ return function(ctx)
 									group.displayGemList = savedDisplayGemList
 									if okRem and remOut then
 										local remStats = ctx.extractStatsTable(remOut)
-										local remDps = useFull and safeNum(remStats.FullDPS, 0) or safeNum(remStats.EffectiveDPS, 0)
+										local remDps = rankingDps(remStats)
 										local dpsLossPct = baseDps > 0 and ((remDps - baseDps) / baseDps * 100.0) or 0.0
 										local dpsContribPct = remDps > 0 and ((baseDps - remDps) / remDps * 100.0) or (baseDps > 0 and 100.0 or 0.0)
 										local impRow = {
@@ -1471,7 +1611,7 @@ return function(ctx)
 
 					local function populateCandidateFromOutput(entry, out, replacedName)
 						local afterStats = ctx.extractStatsTable(out)
-						local newDps = useFull and safeNum(afterStats.FullDPS, 0) or safeNum(afterStats.EffectiveDPS, 0)
+						local newDps = rankingDps(afterStats)
 						local delta = newDps - baseDps
 						local mCost = safeNum(afterStats.ManaCost, 0)
 						local mPerSec = safeNum(afterStats.ManaPerSecondCost, 0)
@@ -1731,9 +1871,61 @@ return function(ctx)
 							populateNeutralCandidate(entry)
 						end
 					end
+
+					-- Post-ranking baseline drift verification: ensure gemList, CoW references,
+					-- and baseline calc output match pre-ranking state with zero leaked mutations.
+					if #gemList ~= preGemCount then
+						baselineVerified = false
+						baselineDrift[#baselineDrift + 1] = "gemList_length_drift:" .. tostring(#gemList) .. "!=" .. tostring(preGemCount)
+						for i = preGemCount + 1, #gemList do
+							gemList[i] = nil
+						end
+					end
+					for i = 1, preGemCount do
+						local snap = preGemSnap[i]
+						if gemList[i] ~= snap.gem then
+							baselineVerified = false
+							baselineDrift[#baselineDrift + 1] = "gemList_slot_drift:" .. tostring(i)
+							gemList[i] = snap.gem
+						end
+						if gemList[i] and gemList[i].enabled ~= snap.enabled then
+							baselineVerified = false
+							baselineDrift[#baselineDrift + 1] = "gemList_enabled_drift:" .. tostring(i)
+							gemList[i].enabled = snap.enabled
+						end
+					end
+					if group.displayGemList ~= savedDisplayGemList then
+						baselineVerified = false
+						baselineDrift[#baselineDrift + 1] = "displayGemList_drift"
+						group.displayGemList = savedDisplayGemList
+					end
+					local hasUnrestoredDrift = false
+					local okPostBase, postBaseOut = pcall(calcFunc, optOverride, useFull, fastOpts)
+					if not (okPostBase and matchesBaseSnapshot(postBaseOut)) then
+						baselineVerified = false
+						hasUnrestoredDrift = true
+						baselineDrift[#baselineDrift + 1] = "baseline_stats_drift"
+					end
+					if hasUnrestoredDrift then
+						baselineDrift._hasUnrestored = true
+					end
 				end)
 
 				restoreCalcHooks()
+				if calcs.offence ~= origOffence or calcs.buildModListForNodeList ~= origBuildNodes then
+					baselineVerified = false
+					baselineDrift[#baselineDrift + 1] = "calc_hook_not_restored"
+					calcs.offence = origOffence
+					calcs.buildModListForNodeList = origBuildNodes
+				end
+				if not baselineVerified then
+					local hasUnrestored = baselineDrift._hasUnrestored == true
+					baselineDrift._hasUnrestored = nil
+					local driftPrefix = hasUnrestored
+						and "Optimizer baseline drift detected: "
+						or "Optimizer baseline drift detected and restored: "
+					warnings[#warnings + 1] = driftPrefix .. table.concat(baselineDrift, ", ")
+				end
 				for _, entry in ipairs(supports) do
 					entry._gemData = nil
 					entry._targetIdx = nil
@@ -1798,6 +1990,8 @@ return function(ctx)
 				count = #supports,
 				patchOverlay = (ctx.getEffectivePatchOverlay and ctx.getEffectivePatchOverlay(build)) or "off",
 				excludedRemoved10Count = excludedRemoved10Count,
+				baselineVerified = baselineVerified,
+				baselineDrift = baselineDrift,
 				supports = supports,
 				warnings = warnings,
 			}
@@ -2191,7 +2385,7 @@ return function(ctx)
 					local nid = tonumber(rawId)
 					local node = nid and nodesTbl[nid] or nil
 					outResults[idx] = { nodeId = nid or rawId, ok = false }
-					if node then
+					if node and not lockedReason(build.spec, node) then
 						if nodeNeedsExactPerform(node, false) then
 							exactSeen[idx] = true
 							exactIndices[#exactIndices + 1] = idx
@@ -2229,7 +2423,7 @@ return function(ctx)
 					checkParentAlive()
 					local nid = tonumber(rawIds[idx])
 					local node = nid and nodesTbl[nid] or nil
-					if node then
+					if node and not lockedReason(build.spec, node) then
 						local okE, afterVal, delta, pct = evalNodeExact(node)
 						if okE then
 							outResults[idx] = {
@@ -2247,7 +2441,7 @@ return function(ctx)
 					if idx % 16 == 0 then checkParentAlive() end
 					local nid = tonumber(rawId)
 					local node = nid and nodesTbl[nid] or nil
-					if node then
+					if node and not lockedReason(build.spec, node) then
 						local okE, afterVal, delta, pct = evalNodeExact(node)
 						if okE then
 							outResults[idx] = {
@@ -2322,7 +2516,7 @@ return function(ctx)
 		local addedDetails = {}
 		local removedDetails = {}
 
-		for _, rawId in ipairs((params and params.addNodeIds) or {}) do
+		for _, rawId in ipairs(ctx.orderPassives(build.spec, params.addNodeIds or {}, params.removeNodeIds)) do
 			local nid = tonumber(rawId)
 			local node = nid and build.spec.nodes[nid]
 			if not node then
@@ -2365,7 +2559,7 @@ return function(ctx)
 		if next(remSet) ~= nil then calcParams.removeNodes = remSet end
 
 		local newOut = calcFunc(calcParams, true)
-		local comp = buildStatComparison(baseOut, newOut)
+		local comp = buildStatComparison(baseOut, newOut, params and params.extraFields)
 		return {
 			slot = slotName,
 			addedNodes = addedDetails,
@@ -2511,7 +2705,7 @@ return function(ctx)
 				if loopCounter % 32 == 0 then checkParentAlive() end
 				local isTargetType = (node.type == "Notable") or (includeKeystones and node.type == "Keystone")
 				local canAnoint = (sortBy ~= "anoint") or (type(node.recipe) == "table" and #node.recipe > 0 and not grantedPassives[nodeId])
-				if isTargetType and canAnoint and not node.ascendancyName and not node.alloc and node.modKey and node.modKey ~= "" then
+				if isTargetType and canAnoint and not lockedReason(build.spec, node) and not node.ascendancyName and not node.alloc and node.modKey and node.modKey ~= "" then
 					local dist = tonumber(node.pathDist) or 1000
 					if sortBy == "anoint" or dist <= maxPathDist then
 						if not singleCache[node.modKey] then
@@ -2654,15 +2848,11 @@ return function(ctx)
 		local slotName = ctx.normalizeSlotName(params, "slot")
 		local entry = ctx.ensureSlot(slotName, true)
 		local build = ctx.build
+		local allocated = ctx.orderPassives(build.spec, params.nodeIds)
 		ctx.pushUndoSnapshot(entry)
 		build.spec:BuildAllDependsAndPaths()
-		local allocated = {}
-		for _, rawId in ipairs(params.nodeIds) do
-			local nid = tonumber(rawId)
-			local node = nid and build.spec.nodes[nid]
-			if not node then
-				error("Unknown passive nodeId " .. tostring(rawId), 0)
-			end
+		for _, nid in ipairs(allocated) do
+			local node = build.spec.nodes[nid]
 			if params.connectPath ~= false and node.path and #node.path > 0 then
 				build.spec:AllocNode(node)
 			else
@@ -2670,7 +2860,6 @@ return function(ctx)
 				build.spec.allocNodes[nid] = node
 				build.spec:BuildAllDependsAndPaths()
 			end
-			allocated[#allocated + 1] = nid
 		end
 		ctx.finalizeSlotMutation(entry)
 		return {
@@ -2722,7 +2911,7 @@ return function(ctx)
 		local matches = {}
 		for nodeId, node in pairs(build.spec.nodes or {}) do
 			if type(nodeId) == "number" and node.dn and node.dn ~= "" then
-				if (not onlyType or node.type == onlyType)
+				if not lockedReason(build.spec, node) and (not onlyType or node.type == onlyType)
 					and (not anointableOnly or (not node.alloc and not node.ascendancyName and type(node.recipe) == "table" and #node.recipe > 0)) then
 					local hit = (q == "") or (node.dn:lower():find(q, 1, true) ~= nil)
 					if not hit and node.sd then
@@ -2788,6 +2977,15 @@ return function(ctx)
 		local slotCtrl = build.itemsTab.slots[targetSlot]
 		if not slotCtrl then
 			error("Unknown equipment slot '" .. targetSlot .. "'", 0)
+		end
+
+		local targetWeaponSet = ctx.slotWeaponSetNumber(targetSlot)
+		local origWeaponSet = ctx.getActiveWeaponSet(build)
+		local switchedWeaponSet = false
+		if targetWeaponSet and targetWeaponSet ~= origWeaponSet then
+			ctx.setActiveWeaponSet(build, targetWeaponSet)
+			ctx.refreshBuild()
+			switchedWeaponSet = true
 		end
 
 		local mainOut = build.calcsTab and build.calcsTab.mainOutput
@@ -2905,6 +3103,37 @@ return function(ctx)
 			ctx.closeAllPopups()
 		end
 
+		local equipped = build.itemsTab.items[origSelItemId]
+		local weapon = equipped and equipped.base.weapon and equipped.weaponData[slotCtrl.slotNum]
+		local eqPhysDps = weapon and weapon.PhysicalDPS
+		local eqEleDps = weapon and weapon.ElementalDPS
+		local eqTotalDps = weapon and weapon.TotalDPS
+		local targetMainHitDamageType = nil
+		do
+			local envPlayer = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.player
+			local outNow = envPlayer and envPlayer.output
+			if outNow then
+				local curStats = ctx.extractStatsTable(outNow)
+				local act = curStats.EffectiveDPSSource == "minion" and outNow.Minion or outNow
+				local hit = act and (act.MainHand or act)
+				local bestAvg = 0
+				if hit then
+					for _, kind in ipairs({ "Physical", "Fire", "Cold", "Lightning", "Chaos" }) do
+						local avg = hit[kind .. "HitAverage"]
+						if avg and avg > bestAvg then
+							bestAvg = avg
+							targetMainHitDamageType = kind
+						end
+					end
+				end
+			end
+		end
+
+		if switchedWeaponSet then
+			ctx.setActiveWeaponSet(build, origWeaponSet)
+			ctx.refreshBuild()
+		end
+
 		if not okRun then
 			qg = nil
 			collectgarbage("collect")
@@ -2949,14 +3178,15 @@ return function(ctx)
 			query = capturedQuery,
 			sort = { ["statgroup.0"] = "desc" },
 		} or dkjson.null
-		local equipped = build.itemsTab.items[origSelItemId]
-		local weapon = equipped and equipped.base.weapon and equipped.weaponData[slotCtrl.slotNum]
 
 		return {
 			slot = slotName,
 			targetSlot = targetSlot,
 			itemCategory = itemCategoryStr,
-			equippedPhysicalDps = weapon and weapon.PhysicalDPS,
+			equippedPhysicalDps = eqPhysDps,
+			equippedElementalDps = eqEleDps,
+			equippedTotalDps = eqTotalDps,
+			mainHitDamageType = targetMainHitDamageType,
 			totalWeightedMods = totalWeightedMods,
 			elapsedMs = (os.clock() - t0) * 1000.0,
 			warning = capturedErr or dkjson.null,
@@ -2975,6 +3205,18 @@ return function(ctx)
 		{ radiusIndex = 11, ringIndex = 7, label = "Very Large Ring (1650-1950)" },
 		{ radiusIndex = 12, ringIndex = 8, label = "Massive Ring (1800-2100)" },
 	}
+
+	-- Equal gains are common for overlapping rings. Prefer saving travel points,
+	-- then use the same stable socket and ring order before and after refinement.
+	local function betterRadiusCandidate(a, b)
+		if math.abs(a.perPointDelta - b.perPointDelta) > 1e-4 then
+			return a.perPointDelta > b.perPointDelta
+		end
+		if a.delta ~= b.delta then return a.delta > b.delta end
+		if a.normalPointsSaved ~= b.normalPointsSaved then return a.normalPointsSaved > b.normalPointsSaved end
+		if a.socketNodeId ~= b.socketNodeId then return a.socketNodeId < b.socketNodeId end
+		return a.ringIndex < b.ringIndex
+	end
 
 	methods.rank_radius_jewel_sockets = function(params)
 		local slotName = ctx.normalizeSlotName(params, "slot")
@@ -3079,7 +3321,7 @@ return function(ctx)
 		local qualifyingSockets = {}
 		for nodeId, sockNode in pairs(specNodes) do
 			local isSocket = (sockNode.type == "Socket" or sockNode.isJewelSocket == true) and not sockNode.ascendancyName
-			if isSocket and type(sockNode.nodesInRadius) == "table" then
+			if isSocket and not lockedReason(build.spec, sockNode) and type(sockNode.nodesInRadius) == "table" then
 				local sockAlloc = sockNode.alloc == true
 				local sockDist = sockAlloc and 0 or (tonumber(sockNode.pathDist) or 1000)
 				if sockDist <= maxSocketDist then
@@ -3128,7 +3370,7 @@ return function(ctx)
 				local nearUnallocNotables = {}
 				for rId, rawNode in pairs(inRadius) do
 					local rNode = specNodes[rId] or rawNode
-					if not rNode.ascendancyName then
+					if not rNode.ascendancyName and not lockedReason(build.spec, rNode) then
 						if rNode.alloc then
 							if rNode.type == "Notable" then
 								allocNotables[#allocNotables + 1] = stripPobColorCodes(rNode.dn or tostring(rNode.id))
@@ -3206,7 +3448,7 @@ return function(ctx)
 				local allocSmalls = 0
 				for rId, rawNode in pairs(inRadius) do
 					local rNode = specNodes[rId] or rawNode
-					if not rNode.ascendancyName then
+					if not rNode.ascendancyName and not lockedReason(build.spec, rNode) then
 						if rNode.type == "Keystone" then
 							keystonesInRad[#keystonesInRad + 1] = rNode
 						elseif rNode.alloc then
@@ -3289,7 +3531,7 @@ return function(ctx)
 						local savedTravelPts = 0
 						for rId, rawNode in pairs(inRing) do
 							local rNode = specNodes[rId] or rawNode
-							if rNode.type == "Notable" and not rNode.ascendancyName and not rNode.alloc and rNode.modKey and rNode.modKey ~= "" then
+							if rNode.type == "Notable" and not rNode.ascendancyName and not lockedReason(build.spec, rNode) and not rNode.alloc and rNode.modKey and rNode.modKey ~= "" then
 								local sDelta = singleDeltaCache[rNode.modKey]
 								if sDelta == nil then
 									nodeEvalCount = nodeEvalCount + 1
@@ -3355,12 +3597,7 @@ return function(ctx)
 			end
 		end
 
-		table.sort(candidates, function(a, b)
-			if math.abs(a.perPointDelta - b.perPointDelta) > 1e-4 then
-				return a.perPointDelta > b.perPointDelta
-			end
-			return a.delta > b.delta
-		end)
+		table.sort(candidates, betterRadiusCandidate)
 
 		local refineCount = math.min(#candidates, topN)
 		for i = 1, refineCount do
@@ -3412,12 +3649,7 @@ return function(ctx)
 					c.perPointDelta, c.perPointPct = c.delta, c.pct
 				end
 			end
-			table.sort(candidates, function(a, b)
-				if math.abs(a.perPointDelta - b.perPointDelta) > 1e-4 then
-					return a.perPointDelta > b.perPointDelta
-				end
-				return a.delta > b.delta
-			end)
+			table.sort(candidates, betterRadiusCandidate)
 		end
 
 		local trimmed = {}
@@ -3428,12 +3660,7 @@ return function(ctx)
 			trimmed[i] = c
 		end
 
-		table.sort(trimmed, function(a, b)
-			if math.abs(a.perPointDelta - b.perPointDelta) > 1e-4 then
-				return a.perPointDelta > b.perPointDelta
-			end
-			return a.delta > b.delta
-		end)
+		table.sort(trimmed, betterRadiusCandidate)
 
 		collectgarbage("collect")
 
@@ -3487,7 +3714,7 @@ return function(ctx)
 
 		local matches = {}
 		for nodeId, node in pairs(build.spec.nodes or {}) do
-			if (node.type == "Notable" or node.type == "Keystone") and not node.ascendancyName and not node.alloc then
+			if (node.type == "Notable" or node.type == "Keystone") and not node.ascendancyName and not node.alloc and not lockedReason(build.spec, node) then
 				local dist = tonumber(node.pathDist) or 1000
 				if dist <= maxDist then
 					local hay = ((node.dn or "") .. "\n" .. table.concat(node.sd or {}, "\n")):lower()

@@ -10,10 +10,10 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from poe2brain import mcp_server
 from poe2brain.cli import app
 from poe2brain.config import CN_MARKET_URL, GameRealm, normalize_league_name
 from poe2brain.http import GGGRateLimiter, Poe2HttpClient
+from poe2brain.mcp import core_tools, knowledge_tools
 from poe2brain.trade.link_builder import (
     TRADE_LINK_PRESETS,
     build_trade_link,
@@ -206,7 +206,7 @@ def test_full_filter_coverage_and_weighted_and_exchange() -> None:
     assert "/trade2/exchange/poe2/" in ex.trade_url
     assert ex.trade2_query == {
         "exchange": {
-            "status": {"option": "online"},
+            "status": {"option": "securable"},
             "have": ["exalted"],
             "want": ["divine"],
             "minimum": 5,
@@ -278,7 +278,7 @@ def test_cn_realm_returns_cn_guide_without_international_http(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
-    mcp_server.poe2_init(GameRealm.CN)
+    knowledge_tools.poe2_init(GameRealm.CN)
 
     def _boom(_request: httpx.Request) -> httpx.Response:
         raise AssertionError("CN realm must never POST to international Trade2 API")
@@ -294,7 +294,8 @@ def test_cn_realm_returns_cn_guide_without_international_http(
             )
             assert res.realm == "cn"
             assert res.verified is False
-            assert res.trade_url == CN_MARKET_URL
+            assert res.trade_url == res.prefilled_url
+            assert res.trade_url.startswith(f"{CN_MARKET_URL}/search/poe2/")
             assert res.cn_market_url == CN_MARKET_URL
             assert any("accessory.ring" in line for line in res.cn_filter_guide)
     finally:
@@ -305,7 +306,7 @@ def test_cli_and_mcp_trade_link_offline_and_discovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
-    mcp_server.poe2_init(GameRealm.INTERNATIONAL)
+    knowledge_tools.poe2_init(GameRealm.INTERNATIONAL)
     runner = CliRunner()
 
     presets_cli = runner.invoke(app, ["trade", "link", "--list-presets", "--json"])
@@ -354,13 +355,13 @@ def test_cli_and_mcp_trade_link_offline_and_discovery(
     assert rich_cli.exit_code == 0, rich_cli.output
     assert "https://www.pathofexile.com/trade2/search/poe2/" in rich_cli.stdout
 
-    mcp_presets = mcp_server.poe2_trade_link(list_presets=True)
+    mcp_presets = core_tools.poe2_trade_link(list_presets=True)
     assert mcp_presets["count"] >= 14
 
-    mcp_stats = mcp_server.poe2_trade_link(search_stats="flat cold", category="ring")
+    mcp_stats = core_tools.poe2_trade_link(search_stats="flat cold", category="ring")
     assert mcp_stats["stats"][0]["trade_ids"] == ["explicit.stat_4067062424"]
 
-    mcp_link = mcp_server.poe2_trade_link(
+    mcp_link = core_tools.poe2_trade_link(
         preset="triple_flat_ring",
         base_type="Breach Ring",
         max_price="10d",
@@ -452,14 +453,15 @@ def test_strict_aps_bounds(spec: str, expected: dict[str, float]) -> None:
 
 def test_localized_cn_trade2_guide(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
-    mcp_server.poe2_init(GameRealm.CN)
+    knowledge_tools.poe2_init(GameRealm.CN)
     res = build_trade_link(
         unique_name="无根之源",
         base_type="宝钻",
         stats={"获得等同于#%伤害的额外火焰伤害": 5},
         live=False,
     )
-    assert (res.realm, res.trade_url) == ("cn", CN_MARKET_URL)
+    assert res.realm == "cn"
+    assert res.trade_url.startswith(f"{CN_MARKET_URL}/search/poe2/")
     assert (res.unique_name, res.base_type) == ("From Nothing", "Diamond")
     guide = "\n".join(res.cn_filter_guide)
     assert "无根之源" in guide and "宝钻" in guide
@@ -467,3 +469,84 @@ def test_localized_cn_trade2_guide(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert normalize_league_name("永久（专家）") == "Hardcore"
     assert normalize_league_name("標準模式") == "Standard"
     assert normalize_league_name("瓦尔克拉斯征服者（专家）") == "HC Conquerors of Wraeclast"
+
+
+def test_multi_slot_defaults_offline_and_opens_staggered(monkeypatch):
+    import time
+    import webbrowser
+
+    events = []
+    monkeypatch.setattr(webbrowser, "open", events.append)
+    monkeypatch.setattr(time, "sleep", events.append)
+    monkeypatch.setattr(Trade2Client, "search", lambda *a, **kw: pytest.fail("live search"))
+    response = CliRunner().invoke(
+        app, ["trade", "link", "-c", "bow", "-c", "ring", "--max-price", "2ex", "--open", "--json"]
+    )
+    assert response.exit_code == 0, response.output
+    links = json.loads(response.stdout)["links"]
+    urls = [link["prefilled_url"] for link in links]
+    assert all("?q=" in url for url in urls)
+    assert events == [urls[0], 3, urls[1]]
+    events.clear()
+    result = core_tools.poe2_trade_link(
+        category=["bow", "ring"], max_price="2ex", open_browser=True
+    )
+    assert [link["trade_url"] for link in result["links"]] == urls
+    assert events == [urls[0], 3, urls[1]]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_trade_long_ban_never_sleeps_or_retries(asynchronous):
+    import asyncio
+
+    from poe2brain.http import TradeRateLimited
+
+    calls = []
+
+    def ban(req):
+        calls.append(req)
+        return httpx.Response(429, headers={"Retry-After": "2220"})
+
+    transport = httpx.MockTransport(ban)
+    limit = GGGRateLimiter(clock=lambda: 100, sleep_sync=lambda _: pytest.fail("long sleep"))
+    http = Poe2HttpClient(rate_limiter=limit, sync_transport=transport, async_transport=transport)
+    trade = Trade2Client(http_client=http)
+    with pytest.raises(TradeRateLimited, match="offline") as error:
+        if asynchronous:
+            asyncio.run(trade.asearch())
+        else:
+            trade.search()
+    assert error.value.retry_after == 2221
+    link = build_trade_link(category="bow", live=True, trade2_client=trade)
+    assert not link.verified and "?q=" in link.trade_url
+    assert link.retry_after_seconds == 2221
+    assert any("2221s" in warning for warning in link.warnings)
+    assert len(calls) == 1
+    http.close()
+    asyncio.run(http.aclose())
+
+
+def test_trade_search_paces_and_reserves_last_browser_request(tmp_path, monkeypatch):
+    import poe2brain.http as http
+
+    now = [100.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(http.time, "time", lambda: now[0])
+    limiter = GGGRateLimiter(clock=lambda: now[0], sleep_sync=sleep)
+    monkeypatch.setattr(http, "DEFAULT_GGG_RATE_LIMITER", limiter)
+    url = "https://www.pathofexile.com/api/trade2/search/poe2/Test"
+    bucket = http.infer_ggg_bucket(url)
+    limiter.update_from_headers(
+        {"X-Rate-Limit-Ip": "5:10:60", "X-Rate-Limit-Ip-State": "1:10:0"}, url=url
+    )
+    assert limiter.acquire_sync(bucket) == 3
+    limiter.update_from_headers(
+        {"X-Rate-Limit-Ip": "15:60:120", "X-Rate-Limit-Ip-State": "14:60:0"}, url=url
+    )
+    with pytest.raises(http.TradeRateLimited):
+        limiter.acquire_sync(bucket)
+    assert now[0] == 103

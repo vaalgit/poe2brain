@@ -7,7 +7,7 @@
 [![CI (Windows + macOS)](https://img.shields.io/github/actions/workflow/status/lifan-builds/poe2brain/ci.yml?branch=main&style=flat-square&label=CI%20Windows%20%2B%20macOS)](https://github.com/lifan-builds/poe2brain/actions/workflows/ci.yml)
 [![准确率基准](https://img.shields.io/badge/PoE2Bench-27.3%25%20%E2%86%92%20100%25-22c55e?style=flat-square)](#准确率实测接入-poe2brain-前后对比)
 [![游戏支持](https://img.shields.io/badge/游戏-流放之路2%20(PoE2)-d4a24c?style=flat-square)](https://github.com/lifan-builds/poe2brain)
-[![工具数](https://img.shields.io/badge/MCP%20%2B%20CLI-61%20个全功能工具-38bdf8?style=flat-square)](#完整工具与命令速查)
+[![64 个 MCP 工具和 148 个 CLI 命令](https://img.shields.io/badge/64%20个%20MCP%20工具-148%20个%20CLI%20命令-38bdf8?style=flat-square)](#完整工具与命令速查)
 [![平台](https://img.shields.io/badge/支持系统-Windows%20%7C%20macOS%20%7C%20Linux-64748b?style=flat-square)](#windows--macos-3-分钟上手)
 [![免费开源](https://img.shields.io/badge/协议-GPL--3.0--only%20完全免费开源-e11d48?style=flat-square)](LICENSE)
 
@@ -35,15 +35,15 @@
 
 直接拿通用大模型问《流放之路 2》配装、做装或市集捡漏，90% 会翻车：AI 会用流放 1 的老黄历告诉你「75% 格挡上限」「改造石洗词缀」「用工艺台」「用已删除的同质化预兆」，甚至把 PoB 战神勾选的虚高面板当成真实伤害。
 
-**`poe2brain`** 是一套 **完全免费开源、跨平台（Windows 零编译）** 的 PoE2 专属智能引擎：同一套核心同时提供 **132 个 CLI 命令**（`poe2`）与 **61 个 MCP 工具**（`poe2brain-mcp`），把本地后台真跑的 **Path of Building 2**、离线同步的 PoE2 真值数据库、实时市集按 PoB2 权重找提升、做装期望求解器和防崩过滤器工坊直接交给你的 AI 助手。
+**`poe2brain`** 是一套 **完全免费开源、跨平台（Windows 零编译）** 的 PoE2 专属智能引擎：同一套核心同时提供 **148 个 CLI 命令**（`poe2`）与 **64 个 MCP 工具**（`poe2brain-mcp`），把本地后台真跑的 **Path of Building 2**、离线同步的 PoE2 真值数据库、实时市集按 PoB2 权重找提升、做装期望求解器和防崩过滤器工坊直接交给你的 AI 助手。
 
 | 玩家 / AI 常见痛点 | 直接问普通 AI / 手工查表 | 用 `poe2brain` (PoE2) |
 | :--- | :--- | :--- |
-| **拿流放 1 规则套流放 2** | 瞎编 75% 格挡、工艺台、已删除通货 | **离线 SQLite + FTS5 真值库（PoE2 `1.0.0.2` 瓦尔克拉斯征服者）**：918 条官方弹窗、118 张机制卡片、1,352 宝石 / 528 暗金 / 4,071 实装底材 / 16,443 词缀阶梯 / 5,073 天赋点、10 职业 / 27 升华、单次批量查证（`queries`/`topics`），**支持中文直接搜** |
+| **拿流放 1 规则套流放 2** | 瞎编 75% 格挡、工艺台、已删除通货 | **离线 SQLite + FTS5 真值库（PoE2 `1.0.0.5` 瓦尔克拉斯征服者）**：921 条官方弹窗、158 张机制卡片、1,352 宝石 / 528 暗金 / 3,822 实装底材 / 16,454 词缀阶梯 / 5,073 天赋点、10 职业 / 27 升华、单次批量查证（`queries`/`topics`），**支持中文直接搜** |
 | **抄到「PoB 战神」水货 BD** | 只看勾满药剂/满感电的虚假面板 | **本地后台真跑 PoB2（原生 `1_0` 天赋树，含决斗者/暗影刺客/深渊巫妖）**：一键**真实攻坚面板体检 (`pob audit`)**（抗性反转/无视抗性反协同审计、神谕必爆 50% 惩罚、1.0 新升华红字提示）+ 前 5 项配装瓶颈 |
-| **想找冷门高伤高速黑马 BD** | 榜一全是天价镜子装或烂大街 Meta | **每日自动实算更新的实时 BD 索引**（GitHub Actions 滚动发布 + 本地 SQLite 缓存）：一句 `--preset sleeper` 1 秒算出真实 DPS × 移速 × 稀有度黑马榜 |
-| **市集挑装备全靠眼看拍脑袋** | 看不出哪把底子打满品质符文后提升最大 | 按你当前 **PoB2 真实边际权重** 搜市集，自动模拟补满 **20% 品质 + 符文** 再按真实 DPS/EHP 性价比排序 |
-| **做装靠感觉容易血本无归** | 不懂 PoE2 阶梯通货等级下限与词池互斥 | **精确条件词池 MDP + 蒙特卡洛 (`p50`/`p80`/`p95`)**，直接算出「自己做 vs 市集买」谁更赚 |
+| **想找冷门 BD** | 翻来覆去都是那几套热门玩法 | **`poe2 discover run --live`** 扫描本地数据库，找出值得一试的机制组合，检查装备能否共存，标出 PoB2 可能漏算的效果。用 `poe2 ninja anomalies` 还能从已保存的 BD 里找出少见的搭配。 |
+| **市集换装怕翻车** | 两件装备单看都有提升，一起穿却不够精魂 | **`poe2 trade picks`** 按性价比挑装备。加 `--verify-pins` 核对链接是否只命中目标挂单，配合 `--from-build` 和 `--joint-cart` 在 PoB2 里整套试穿，检查换装顺序。 |
+| **买成品还是自己做** | 半成品标价便宜，做坏几次就可能比成品还贵 | **`poe2 trade picks --include-semi-finished`** 把底材、材料和失败重做的成本算进去，再和能一口价买到的成品比。载入 BD 后，还会核对宝石等级、伤害转换和防御需求。 |
 | **过滤器漏底材或进游戏直接报错** | `MapTier` / `Expert` 基底写错崩溃，或漏掉 82 物等/超凡工艺底材 | **7 类崩溃自校验编译器 + NeverSink 自动修复**：实时物价分层、绑定 PoB2 抓 82 物等/超凡底材、中英文语音播报 |
 | **担心封号 / Windows 装不上** | 要抠 `POESESSID` Cookie，或在 Windows 折腾 C 编译器 | **零 `POESESSID`、零读内存、零自动交易**（支持本地 PoB2 导入与官方 GGG OAuth 2.1）；**Windows 零编译开箱即用** |
 
@@ -118,8 +118,8 @@ uv run poe2 ninja search --preset sleeper --limit 5
 ```mermaid
 flowchart TB
     A["玩家 & AI 助手<br/>Claude Code · Cursor · Antigravity · Codex · Cherry Studio"]
-    A -->|JSON 命令行| CLI["poe2 (132 个命令)"]
-    A -->|MCP 协议| MCP["poe2brain-mcp (61 个工具)"]
+    A -->|JSON 命令行| CLI["poe2 (148 个命令)"]
+    A -->|MCP 协议| MCP["poe2brain-mcp (默认 6 个 / 全量 64 个)"]
     CLI --> CORE["Python 3.12+ 强类型核心引擎"]
     MCP --> CORE
 
@@ -135,7 +135,7 @@ flowchart TB
 
 ## Windows / macOS 3 分钟上手
 
-> **国内直连卡顿 / 没有付费 Claude？** 见 **[国内免代理一键装 &amp; Cherry Studio / Trae + DeepSeek 零 JSON 接入指南](docs/zh/CN_FREE_SETUP.md)**：自带阿里云/南京大学镜像脚本 `scripts/install_cn.ps1`、`poe2 setup-mcp --profile core`（精简 22 工具适配国产模型）、`poe2 doctor` 自检、`poe2 update --cn`（1.0 一键更新）与 `poe2 uninstall` 一键卸载。
+> **国内直连卡顿 / 没有付费 Claude？** 见 **[国内免代理一键装 &amp; Cherry Studio / Trae + DeepSeek 零 JSON 接入指南](docs/zh/CN_FREE_SETUP.md)**：自带阿里云/南京大学镜像脚本 `scripts/install_cn.ps1`、`poe2 setup-mcp --profile core`（精简 6 工具，按需加载模块）、`poe2 doctor` 自检、`poe2 update --cn`（1.0 一键更新）与 `poe2 uninstall` 一键卸载。
 >
 > **不会命令行？最省心的方法（推荐）：** 直接把下面这句话发给你的 AI 编程/桌面客户端（**Claude Code / Cursor / Codex / Antigravity / Trae**），让 AI 全自动帮你装好：
 >
@@ -162,6 +162,17 @@ flowchart TB
 
 ### 第 2 步：下载并初始化 `poe2brain`
 
+只想先试用，可以直接运行 poe2brain 0.10.0，无需克隆仓库。
+
+```bash
+uvx --from poe2brain poe2 doctor
+uvx --from poe2brain poe2 wiki search spirit --json
+```
+
+长期使用可运行 `uv tool install poe2brain`，然后用 `poe2 bootstrap pob2 --cn` 下载计算引擎。
+[Homebrew 配方](Formula/poe2brain.rb) 和 [Scoop 清单](bucket/poe2brain.json) 指向已发布的安装包。
+新版客户端配置、清图与攻坚换辅助、洗点和预兆成本示例见[操作指南](docs/workflows-and-install.md#中文速查)。
+
 已有源码安装的用户可在项目目录运行 `uv run poe2 update`，国内镜像用户运行 `uv run poe2 update --cn`。
 
 ```bash
@@ -187,6 +198,7 @@ uv run poe2 version --json
   uv run poe2 pob import-local --slot main
   ```
 - **国服角色：** 在 WeGame 一键分享角色后，直接运行 `uv run poe2 pob import-character "https://www.wegame.com.cn/helper/poe2/#/share/…" --slot main` 免中转导入（也兼容 PoE2DB 角色页或 PoB 码）。[国服导入步骤](docs/zh/CN_REALM.md)
+  - 手机端或客户端找不到「一键分享」时，用电脑打开 [WeGame 网页助手的角色页](https://www.wegame.com.cn/helper/poe2/#/role)。也可以用 `poe2 pob load` 导入剪贴板里的 PoB 码、PoB2 XML 文件或暗黑核（d2core）链接。
 - **方式 B：直接导入 `poe.ninja` / `poe2db` / `maxroll` / `pobb.in` / `pastebin.com` 链接或 `eN...` 分享码**
   ```bash
   uv run poe2 ninja character "https://poe.ninja/poe2/builds/..." --load-pob --slot main
@@ -203,6 +215,10 @@ uv run poe2 version --json
 ---
 
 ## 接入主流 AI 助手
+
+运行 `poe2 setup-mcp` 后重启客户端。默认 `core` 提供状态、资料搜索、PoB2 体检、构筑搜索、Trade2 链接和 `poe2_module`。其余 59 个工具按需调用。例如向 `poe2_module` 传入 `{"action":"describe","module":"knowledge"}` 查看参数，再传 `{"action":"call","module":"knowledge","tool":"poe2_inspect_gem","args":{"name":"Spark"}}` 查询宝石。用 `{"action":"list"}` 查看所有模块。
+
+旧工作流需要直接调用全部 64 个工具时，运行 `poe2 setup-mcp --profile full`。手动启动时，`poe2brain-mcp --profile core|full` 优先于环境变量 `POE2BRAIN_MCP_PROFILE`。
 
 仓库已自带主流 AI 客户端配置，详细图文步骤见 **[docs/zh/AGENT_SETUP.md](docs/zh/AGENT_SETUP.md)**：
 
@@ -234,7 +250,9 @@ uv run poe2 wiki ascendancy "风暴编织者"
 uv run poe2 wiki mechanic "能量护盾"
 uv run poe2 wiki gem "拉基亚塔的流光"
 
-# 2. 一键挖冷门高伤高速黑马 BD，或用 ! 排除不想看的升华/传奇
+# 2. 扫描补丁差分/异品质/连招乘区黑马，或一键挖冷门高伤高速 BD（支持 ! 排除不想看的升华/传奇）
+uv run poe2 wiki sleepers --limit 10
+uv run poe2 discover run --live --top-k 25 --json
 uv run poe2 ninja search --preset sleeper --limit 5
 uv run poe2 ninja search --ascendancy "!Gemling Legionnaire,!Deadeye" --unique "!Temporalis"
 
@@ -246,7 +264,8 @@ uv run poe2 pob calc-breakdown EnergyShield --slot main
 uv run poe2 pob supports --slot main --max-tier 2 --no-lineage
 uv run poe2 pob radius-jewels --jewel "Controlled Metamorphosis" --slot main
 
-# 找 30% 移速鞋，按生命加两倍总抗性排序
+# 给 70 级角色挑 3 双高性价比移速鞋，逐条核对购买链接
+uv run poe2 trade picks --preset ms_boots --stat 'life:65' --weight 'total life:1' --weight 'total res:2' --max-price 200ex --max-req-level 70 --top-k 3 --verify-pins
 uv run poe2 trade search --preset ms_boots --stat 'life:65' --weight 'total life:1' --weight 'total res:2' --max-price 200ex --fetch-sample 3
 
 # 搜索沃拉娜（Vorana）且种子为 1234 的英雄的悲歌
@@ -259,6 +278,8 @@ uv run poe2 trade upgrades --equip-slot "Weapon 1" --max-exalted 50 --slot main
 uv run poe2 trade plan --slot main --equip-slot Gloves --equip-slot Boots --budget 25 --budget 100 --json
 # 国服或国际服均可传入自选装备与本服价格
 uv run poe2 trade plan --slot main --offers offers.json --budget 25 --budget 100 --objective defence --json
+# 从国服或国际服市集复制一件或多件装备到 offers.txt，保留稀有度，每件末尾可加一行「一口价：15 崇高石」
+uv run poe2 trade import-text --file offers.txt --slot main --json
 
 # 5. 藏身处套利扫描（统一 --budget 支持 500 崇高或 5d 神圣）& 赚钱做装榜
 uv run poe2 econ arbitrage --budget 5d --gold 50000
@@ -271,6 +292,14 @@ uv run poe2 filter restyle semi_strict --base-only --out my_build.filter
 # 已有过滤器可传本地 .filter 路径。以下示例在副本上调整配色
 uv run poe2 filter restyle my_build.filter --base-only --look "暗黑金色" --out my_gold.filter
 ```
+
+**中文极严刷图版**按生成时的国际服物价分级。默认隐藏单价低于 1 崇高的通货，以及低于 3 崇高、底材只对应一件暗金的掉落。若行情波动触发保护，过滤器会暂停按价格隐藏掉落。粉色框表示多个暗金共用底材，按最高报价提示，捡起来鉴定再估价。白底看冰青方块，蓝底看宝蓝菱形，黄底看琥珀六边形。
+
+```sh
+uv run poe2 filter generate --preset cn-very-strict --output poe2brain_CN_VeryStrict_Live.filter
+```
+
+把文件放进游戏设置里打开的过滤器目录，选中后点「重载」。要更新物价，重新生成并重载。[调整门槛、使用音包和离线快照](docs/zh/CN_REALM.md#中文极严刷图版)
 
 ---
 
@@ -290,16 +319,35 @@ uv run poe2 filter restyle my_build.filter --base-only --look "暗黑金色" --o
 
 ## 完整工具与命令速查
 
-61 个 MCP 工具与 132 个 CLI 命令共用同一套引擎。CLI 还提供 `filter simulate`、`craft mods`、`pob equip`、`pob slots` 和 `translate` 等本地工具。
+### 买成品还是买底子自己做
+
+```sh
+poe2 craft semi-recipes --slot belt --ilvl 80 --json
+poe2 trade link -c ring --prefix-count 1..1 --undesecrated --unsanctified --max-price 50ex --offline
+poe2 trade picks --slot crossbow --include-semi-finished --budget 2d --json
+poe2 trade upgrades --equip-slot Boots --stat 'fire resistance >= 30' --include-semi-finished --json
+```
+
+只有 `trade picks` 会在省略 `--stat` 时使用默认目标，弩看 +3 攻击技能，护甲和首饰看 100 生命。没有载入构筑时，`trade upgrades --include-semi-finished` 必须传 `--stat`，`poe2_find_upgrades` 必须传 `stat_filters`。
+
+`craft_vs_buy` 把样本里的成品底价和做装期望总价放在一起。假设每次失败都得重新买底子，期望总价为（底价 + 材料费）÷ 成功率。缺报价时保留空值。载入构筑后，`upgrades` 会按成功时的中位数合成装备，和成品一起用 PoB2 算每神圣石的收益。
+
+找底子可用 `--empty-prefix`、`--empty-suffix`、`--prefix-count`、`--suffix-count`，也可用 `--semi-finished-preset` 选择 `magic_essence`、`exact1_alloy`、`open_desecrate` 或 `3pref_battle`。匿名查词缀数量时会去掉加权组和卖家限制，按崇高石等价预算查各币种。MCP 的 `poe2_trade_link` 和 `poe2_find_upgrades` 传 `include_semi_finished=true` 即可比价。
+
+用 `poe2 pob diff early.xml latest.xml` 并排看两套构筑，或用 `poe2 pob sync-verify latest --dir Builds` 核对桌面版文件和 SHA-256。`pob what-if` 可重复传入 `--candidate`，在同一套构筑上分别试算装备、天赋和战斗条件。
+
+`poe2 trade link --category ring --weight life:1 --max-price 1d --adaptive --json` 默认最多搜三次，目标是找出 10–35 条符合条件的一口价挂单（`status=securable`）。看 `convergence.eligible_count` 就知道有多少条通过了本地筛选。CLI 和 MCP 共用两分钟内的物价和角色快照，加 `--no-cache` 可立即刷新。
+
+64 个 MCP 工具与 148 个 CLI 命令共用同一套引擎。CLI 还提供 `trade picks`、`ninja heatmap`、`filter simulate`、`craft mods`、`pob equip`、`pob slots`、`ninja anomalies` 和 `translate` 等本地工具。
 
 三种优化均在已载入存档的临时副本上预览，保留原存档。`max_evals`（`--max-evals`）包含基线、候选方案和复核次数。天赋点数预算按退点和加点之和计算，始终检查属性需求。
 
-- PoB2 固定在 `868135ae`，支持陷阱制作、暗金盾牌技能和 Nightguard。本地补丁避免重复计算六个护符槽的效果，并更新了 Umbral Well 的 1.0 效果。
-- 1.0.0.2 的 118 张机制卡片涵盖全部基石天赋、Warband 选项和征服者的阵营、城堡与兵种，校验结果为 0 冲突。导入天赋树链接时会保留 `Lessons in War` 的 Warband 选择。
+- PoB2 固定在 v0.26.0（`01b8050f86`），Windows 更新时会核对桌面版实际安装的版本。已同步 1.0.0c 的 159 条更新和前三次热修。如果带了 Melting Maelstrom，构筑体检会提醒你这瓶药造成的混沌自伤无法格挡。本地补丁避免重复计算六个护符槽的效果，并更新了 Umbral Well 的 1.0 效果。
+- 1.0.0.5 的 158 张机制卡片涵盖全部基石天赋、Warband 选项和征服者的阵营、城堡与兵种，校验结果为 0 冲突。导入天赋树链接时会保留 `Lessons in War` 的 Warband 选择。
 - 用 `poe2_pob_export(fmt="learning_html")` 或 `poe2 pob export --format learning_html --out guide.html` 导出单文件交互式 BD 学习指南，离线查看技能、装备、防御和练级路线。
 - 用 `poe2_pob_audit(full=True)` 或 `poe2 pob audit --full --json` 查看 `defense_layers` 的三层防御分析，包括规避（Avoidance）、减伤（Mitigation）和恢复（Recovery）。
-- `poe2 pob hc-audit --client-log PATH --death-recap TEXT` 以只读方式分析 `Client.txt` 中的游戏时长、区域和死亡记录。用 MCP 时，将日志和可选的死亡回顾文本传给 `poe2_pob_hc_audit(client_log=..., death_recap=...)`，补充最近一次死亡的细节。
-- 用 `poe2_pob_supports(check_support="Rapid Attacks I")` 或 `poe2 pob supports --check-support "Rapid Attacks I" --json` 检查辅助宝石，从 `support_check.failed_requirement` 查看不兼容的原因。
+- `poe2 pob hc-audit --client-log PATH --character NAME --death-recap TEXT` 以只读方式分析 `Client.txt` 中的游戏时长、区域和死亡记录。PoE2 1.0 记录自己死亡的格式是 `<角色名> has been slain.`，和队友死亡相同，所以需用 `--character`（MCP 为 `character_name`）指定角色名才会计入。用 MCP 时，将日志和可选的死亡回顾文本传给 `poe2_pob_hc_audit(client_log=..., character_name=..., death_recap=...)`，补充最近一次死亡的细节。
+- 用 `poe2_pob_supports(check_support="Rapid Attacks I", check_only=true)` 或 `poe2 pob supports --check-support "Rapid Attacks I" --check-only --json` 检查辅助宝石，从 `support_check.failed_requirement` 查看不兼容的原因。
 - 用 `poe2 pob spirit --weapon-set 3` 检查第三套武器的精魂池。未计算的数值在文本中显示为 `N/A`，在 JSON 中为 `null`。`poe2_pob_eval_item` 支持 `Charm 6` 和 `Weapon 1 Set 3`，可从 Item Fit 的 `item_fit.verdict` 查看换装是提升、平替还是降级。
 - 载入游侠角色后，运行 `poe2 pob tree --class-region Ranger --reachable-within 3 --json` 查找游侠起点所在 Voronoi 区域内三步可达的未分配天赋。用 `--path-to` 指定节点 ID 或完整名称，查看加点顺序和点数。对应的 `poe2_pob_tree` 参数为 `class_region`、`reachable_within`、`path_to`。
 - 通过机制查询和角色体检核对 Stealth、Valour、Stance、Traps、Runic Ward 和 Shadowcloak。做装前可查阅 Forgemarks、Bloodmarks 和 Potent Liquid Contempt 的同步规则。
@@ -309,7 +357,7 @@ uv run poe2 filter restyle my_build.filter --base-only --look "暗黑金色" --o
 一台电脑运行 `poe2 pob slots sync --to ~/Dropbox/Builds`，另一台运行 `poe2 pob slots sync --from ~/Dropbox/Builds`。也可指定本地 Git 仓库并自行推送。仅同步存档、检查点和指南到 `PATH/poe2brain/`，存档版本按 SHA-256 保存为 XML 检查点。上次同步的共同哈希保存在用户配置目录下的 `poe2brain/slots_sync.json`。仅目标端有改动时跳过，两端改动冲突时保留两份并报告路径。选好版本后让两端内容一致再同步。同步不会传播删除操作，也不处理凭据。
 
 <details>
-<summary><strong>点击展开：全部 61 个 MCP 工具与 CLI 命令一览</strong></summary>
+<summary><strong>点击展开：全部 64 个 MCP 工具与 CLI 命令一览</strong></summary>
 
 | 模块 | 代表 MCP 工具 | 对应 CLI 命令 | 核心用途 |
 | :--- | :--- | :--- | :--- |
@@ -317,14 +365,16 @@ uv run poe2 filter restyle my_build.filter --base-only --look "暗黑金色" --o
 | **[构筑助手](#可选的构筑助手)** | `poe2_inspect_gem(name="Ice Shot")`、`poe2_pob_audit()` | `poe2 web --lang zh --open` | 查询宝石或分析临时构筑，可选工具并查看调用记录与回答模型。 |
 | **本地构筑工作台** | `poe2_pob_tree(path_to=...)`、`poe2_pob_what_if(gem_edits=...)` | `poe2 web --lang zh --open` | 仅限本机。用 PoB2 分享码、支持的网址或已保存的栏位加载临时副本。按天赋全名或 ID 查看点数、分配路径或移除节点，粘贴装备换装，替换主技能组辅助宝石或调整宝石等级与品质。PoB2 逐步重算主技能 DPS、有效生命、生命、能量护盾、抗性和精魂并显示变化。可在当前标签页逐步撤销，刷新或加载其他构筑前请导出分享码，原存档不变。 |
 | **状态** | `poe2_status` | `poe2 version --json`、`poe2 plan "怎么开荒" --json` | `plan_for="怎么开荒"` 按顺序列出工具、参数及缺失输入，不执行调用。检查已同步游戏补丁、数据库、无头 PoB2 就绪度与版本更新提醒（升级执行 `uv run poe2 update --cn`，完成后在客户端重开一次 MCP 开关） |
-| **知识库 (11)** | `poe2_search_knowledge`, `poe2_explain_mechanic`, `poe2_inspect_gem/base/unique/augment/ascendancy`, `poe2_meta_ladder`, `poe2_regex`, `poe2_tablet_plan`, `poe2_relic_plan` | `poe2 wiki search/community/mechanic/companion/gem/base/unique/augment/ascendancy/meta/regex/tablet/relic` | `poe2 wiki community "Spirit"` 或 `source="wiki", query="Spirit"` 返回社区百科摘要、网址和修订时间，缓存一小时，与 GGG 数据分开引用。六种语言的实体名称与批量检索（`queries`/`topics`）、10 职业 / 27 升华、全服 Meta、通用 10 域搜索正则（≤250 字符）、`poe2 wiki regex --from-build --slot main --equip-slot Boots`（`from_build=True`）按 PoB2 需求及权重打包 50 字符内的商店正则，解释词缀取舍，装备部位可选、丝克玛圣物 2D 精确拼盘 |
+| **知识库 (12)** | `poe2_search_knowledge`, `poe2_explain_mechanic`, `poe2_inspect_gem/base/unique/augment/ascendancy`, `poe2_meta_ladder`, `poe2_regex`, `poe2_tablet_plan`, `poe2_relic_plan`, `poe2_scan_sleepers` | `poe2 wiki search/community/mechanic/companion/gem/base/unique/augment/ascendancy/meta/regex/tablet/relic/sleepers` | `poe2 wiki sleepers`（`poe2_scan_sleepers`）离线扫描补丁差分 × 解包 `skill_mechanics` × 异品质 × 瞬回溢出暗金乘区黑马；`poe2 wiki community "Spirit"` 或 `source="wiki", query="Spirit"` 返回社区百科摘要、网址和修订时间，缓存一小时，与 GGG 数据分开引用。六种语言的实体名称与批量检索（`queries`/`topics`）、10 职业 / 27 升华、全服 Meta、通用 10 域搜索正则（≤250 字符）、`poe2 wiki regex --from-build --slot main --equip-slot Boots`（`from_build=True`）按 PoB2 需求及权重打包 50 字符内的商店正则，解释词缀取舍，装备部位可选、丝克玛圣物 2D 精确拼盘 |
 | **异界天赋** | `poe2_tablet_plan` | `poe2 wiki atlas [--subtree Breach] [--mechanic Breach] [--target "Breeding Program"] [--points 6] --json` | 浏览 7 棵子树的 281 个节点。可重复指定机制或地形关键词、目标名称或 ID。`poe2_tablet_plan(mode="atlas", mechanics=["Swamp","bosses"], points=8)` 按词条匹配排序。各目标从对应起点走最短路径，起点免费，共用节点只计一次。 |
 | **剧情路线** | `poe2_search_knowledge` | `poe2 campaign route [--act 1] --json` | `poe2_search_knowledge(campaign=True, act=1)` 按进度列出等级、传送点、首领和永久奖励。省略章节可查看全部 113 个区域。 |
 | **剧情进度** | `poe2_search_knowledge` | `poe2 campaign status --client-log PATH [--class Ranger] --json` | MCP 使用 `campaign=True, client_log=text, class_name="Ranger"`，传入日志文本。按进入区域记录提示可能遗漏的奖励，任务完成情况未知。指定职业后，最近一次开荒的首次进区分段用时保存在 `POE2BRAIN_CACHE_DIR/campaign_splits.sqlite`。 |
 | **桌面悬浮窗** | 仅 CLI | `poe2 overlay --client-log PATH [--slot main]` | Tk 置顶窗口只读轮询 Client.txt，显示当前区域、后续目标和奖励。指定已加载的槽位即可显示 `poe2_pob_export(fmt="ggg_build_pack")` 的练级里程碑。 |
 | **请求限额** | `poe2_status(rate_limits=True)` | `poe2 econ rate-limits --json` | 按 GGG 主机和限流策略查看最近响应头中的剩余请求数及下次可用时间（UTC） |
 | **补丁记录** | `poe2_search_knowledge(patch_feed=True, since="2026-12-10")` | `poe2 wiki patches [--since YYYY-MM-DD] [关键词] --json` | 列出官方补丁和热修，或按实体名（如「急冻陷阱」）检索改动，返回日期及 GGG 原帖链接，含起始日 |
-| **无头 PoB2 (23)** | `poe2_pob_load/export/stats/audit/ablate/compare/hc_audit/eval_item/stat_weights/suggest_nodes/optimize_runes/calc_breakdown/supports/radius_jewels/what_if/verify/import_local/import_character/fix_gaps/spirit/tree/undo/redo` | `poe2 pob load/export/stats/audit/ablate/compare/hc-audit/eval-item/weights/nodes/runes/calc-breakdown/supports/radius-jewels/what-if/verify/import-local/import-character/fix-gaps/spirit/tree/undo/redo/daemon` | `poe2 pob compare --guide-text FILE`（UTF-8）或 `guide_text="使用冰霜射击"` 将中英文攻略与 `slot_a`（默认 `main`）核对，显示置信度并单列歧义行。原生 `1_0` 天赋树、离线 GGG/PoE2DB 天赋链接与旧 `0_5` 存档迁移、真实攻坚体检（抗性反转/无视抗性反协同、神谕必爆 50%）、`--target-checklist` 攻略对照 ROI、`--format ggg_build_pack` 剧情到终局 5 阶段开荒包、全量消融/验证与零成本配平 |
+| **主技能预览** | `poe2_pob_what_if` | `poe2 pob what-if --main-skill-group 1 --main-active-skill 1 --gem-edit '{"skill_group":1,"gem":"Spark","op":"set","set1":false,"set2":false,"set3":true}' --json` | 组号和组内主动技能序号从 1 开始。示例将电火花组绑定到第三套武器，加 `--apply` 保存。 |
+| **无头 PoB2 (24)** | `poe2_pob_load/export/stats/audit/ablate/compare/hc_audit/eval_item/stat_weights/suggest_nodes/optimize_runes/calc_breakdown/supports/radius_jewels/what_if/verify/import_local/import_character/notes/fix_gaps/spirit/tree/undo/redo` | `poe2 pob load/export/stats/audit/ablate/compare/hc-audit/eval-item/weights/nodes/runes/calc-breakdown/supports/radius-jewels/what-if/verify/import-local/import-character/notes/fix-gaps/spirit/tree/undo/redo/daemon` | `poe2 pob compare --guide-text FILE`（UTF-8）或 `guide_text="使用冰霜射击"` 将中英文攻略与 `slot_a`（默认 `main`）核对，显示置信度并单列歧义行。原生 `1_0` 天赋树、离线 GGG/PoE2DB 天赋链接与旧 `0_5` 存档迁移、真实攻坚体检（抗性反转/无视抗性反协同、神谕必爆 50%）、`--target-checklist` 攻略对照 ROI、`--format ggg_build_pack` 剧情到终局 5 阶段开荒包、全量消融/验证与零成本配平 |
+| **临时评估** | 仅 CLI | `poe2 pob eval-xml <XML 文件路径或分享码> [--audit] --json` | 在临时槽位中评估 PoB2 存档，也可用 `--code CODE` 传入分享码。返回 DPS、EHP、抗性、属性和精魂（未计算时为 `null`）。加上 `--audit` 可查看持续 DPS 和面板失真提醒。 |
 | **版本指南** | `poe2_pob_export(fmt="guide", guide_name="Spark", notes="刷图")` | `poe2 guide save NAME [--slot main] [--notes TEXT] [--craft FILE]` | 保存新版本。MCP 用 `craft` 传入做装计划或练习记录对象。 |
 | **指南对比与分享** | `poe2_pob_export(fmt="guide", guide_name="Spark", revision=1, diff=2)` | `poe2 guide list [NAME]`、`show NAME [--rev A]`、`diff NAME [--rev A --rev B]`、`export NAME [--rev A] --out FILE` | 默认对比最近两版的技能、装备、天赋和属性。导出为新的 .html 或 .json 文件。MCP 的 `guide_action` 支持 `list`、`show`、`diff`、`html` 和 `save`。 |
 | **存档同步** | `poe2_pob_export(sync_to="~/Builds")`、`poe2_pob_import_local(sync_from="~/Builds")` | `poe2 pob slots sync --to PATH` 或 `--from PATH` | 与本地目录同步国服及国际服存档、XML/JSON 检查点和各版指南。 |
@@ -339,11 +389,13 @@ uv run poe2 filter restyle my_build.filter --base-only --look "暗黑金色" --o
 | **战斗预设** | `poe2_pob_what_if` | `poe2 pob preset save boss --slot ref`、`list`、`preview boss`、`apply boss` | 用 `preset_save="boss"` 保存，`preset_list=true` 列表，`preset_apply="boss"` 预览目标槽 DPS/EHP 变化，加 `apply=true` 写入。 |
 | **升级顺序** | `poe2_pob_export` | `poe2 pob export --format leveling_order --out order.json` | `fmt="leveling_order"` 使用目标装备和宝石，按 PoB 每点 DPS、EHP 增益排列连通天赋路径，标注任务区域等级、试炼奖励和装备、宝石等级要求。 |
 | **同类角色对比** | `poe2_pob_compare` | `poe2 pob compare --peers CODE1 --peers CODE2 --slot-b main` | 传入 `peers=[...]`（代码或网址）或本地筛选 `peer_filter={"skill":"Spark"}`（`--peers '{"skill":"Spark"}'`），实测缺少的辅助宝石、暗金、核心及大点中最常见的五项，按 DPS 增益排序。 |
+| **离线比装** | `poe2_parse_item(item_text=..., slot="main")` | `poe2 trade import-text - --slot main --json` | 从标准输入读取市集装备文本，用本地 PoB2 按 DPS 变化排名，逐件显示 EHP 变化和失败原因。保留原币种，缺价为 null，不联网查价或换算。 |
 | **自有装备** | `poe2_plan_upgrades` | `poe2 trade plan --offers owned.json --floor Life=4000 --floor FireResist=75 --json` | 自有装备填 `slot`、`listing_id`、`item_text`，省略价格及预算。`floors={"Life":4000,"FireResist":75}` 替代默认抗性和 EHP 不降低限制。`floor_checks` 列出未达标属性和最少换装方案。 |
 | **经济搬砖 (5)** | `poe2_currency_price`, `poe2_market_scan`, `poe2_boss_ev`, `poe2_farming_strategy`, `poe2_scan_arbitrage` | `poe2 econ price/scan/bosses/farming/arbitrage`<br>`poe2 econ replay [--since DATE] [item]` | 赛季回放用 `since`、`date`（UTC，YYYY-MM-DD）和可选 `item` 比较崇高价格，默认从首个存档日到最新日。每个赛季每日最多收录 40 种通货和 40 件暗金，缺价为 null，省略物品按涨跌幅绝对值排名。 崇高本位实时物价（含 `fetched_at` / `data_age_seconds` 时效戳）、赛季初/终局异界搬砖与大师策略（`poe2 econ farming --atlas-points 8` 或 `poe2_farming_strategy(atlas_points=8)` 为每种异界策略规划天赋）、门票收益比、精确金币税感知套利与复利阶梯 |
 | **兑换链** | `poe2_scan_arbitrage(chain=["ex","div","c","ex"])` | `poe2 econ chain Exalted Divine Chaos Exalted --budget 1d --json` | 用同一行情快照及逐笔带时间戳的 Trade2 报价计算崇高净收益，金币税单列。默认投入一个起始通货，注意库存提示。 |
-| **市集估价 (6)** | `poe2_parse_item`, `poe2_price_check`, `poe2_triage_dump`, `poe2_trade_link`, `poe2_find_upgrades`, `poe2_plan_upgrades` | `poe2 trade parse/check/triage/link/search/upgrades/plan`<br>`poe2 trade stash track --file dump.txt`<br>`poe2 trade stash history`<br>`poe2 trade stash diff [--compare-to TIMESTAMP]` | 仅 `track=True` 或 `stash track` 将粘贴原文和报价按赛季存入本地 `POE2BRAIN_CACHE_DIR/stash.sqlite`。用 `compare_to="previous"` 或历史时间戳对比，新增按现价、移出按原价、保留部分计算价差，缺价时总值为 null。 中英文 `Ctrl+C` 解析（支持俄、韩、日文物品名和基底名）、实时估价与异常压价检测、四倍仓分拣、全场景市集链接自动生成（支持 AND/COUNT/WEIGHT/NOT 与三点伤等预设）、PoB2 真实提升捡漏、多档预算整套配装。国际服实时 `upgrades` 和 `plan` 加 `--include-unfinished`（`include_unfinished=True`），比较成品价与缺一条词缀的底价加崇高石或精髓期望花费（单价除以命中率）。失败可能占用空位，不计换底和补救费用。各部位估价单列，不计入配装方案。[自选报价文件示例](.agents/skills/poe2brain/references/trade-economy.md#multi-slot-budget-plans) |
+| **市集估价 (6)** | `poe2_parse_item`, `poe2_price_check`, `poe2_triage_dump`, `poe2_trade_link`, `poe2_find_upgrades`, `poe2_plan_upgrades` | `poe2 trade parse/import-text/check/triage/link/search/upgrades/plan`<br>`poe2 trade stash track --file dump.txt`<br>`poe2 trade stash history`<br>`poe2 trade stash diff [--compare-to TIMESTAMP]` | 仅 `track=True` 或 `stash track` 将粘贴原文和报价按赛季存入本地 `POE2BRAIN_CACHE_DIR/stash.sqlite`。用 `compare_to="previous"` 或历史时间戳对比，新增按现价、移出按原价、保留部分计算价差，缺价时总值为 null。 中英文 `Ctrl+C` 解析（支持俄、韩、日文物品名和基底名）、实时估价与异常压价检测、四倍仓分拣、全场景市集链接自动生成（支持 AND/COUNT/WEIGHT/NOT 与三点伤等预设）、PoB2 真实提升捡漏、多档预算整套配装。国际服实时 `upgrades` 和 `plan` 加 `--include-unfinished`（`include_unfinished=True`），比较成品价与缺一条词缀的底价加崇高石或精髓期望花费（单价除以命中率）。失败可能占用空位，不计换底和补救费用。各部位估价单列，不计入配装方案。[自选报价文件示例](.agents/skills/poe2brain/references/trade.md#multi-slot-budget-plans) |
 | **历史价格** | `poe2_currency_price("Divine Orb", history=True, days=7)` | `poe2 econ history "<物品>" [--days 7] [--league "<赛季>"] --json` | 查看 poe2scout 物品或通货小时价格、来源、赛季和时间戳，崇高石 = 1.0 |
+| **半成品做装** | `poe2_craft_semi_plan` | `poe2 craft semi-recipes --slot belt --ilvl 80 --json` | 列出当前可用的做装方案。传入 `item_text`、`prices_ex` 和 `target_spec` 可按实际装备计算。 |
 | **做装求解 (6)** | `poe2_craft_odds`, `poe2_craft_plan`, `poe2_craft_omens`, `poe2_scan_craft_profit`, `poe2_craft_next`, `poe2_craft_sweetspot` | `poe2 craft odds/plan/plan-v2/omens/profit/next/sweetspot` | 精确 MDP / Hypergraph SSP v2 做装求解（支持 `--auto-target-slot`、`--flex`、`--jackpot`）、预兆覆盖表、半成品下一步与止损、最佳物等甜点、高利润榜 |
 | **通货收益** | `poe2_pob_eval_item(orb="Chaos Orb", equip_slot="Ring 1", item_text=...)` | `poe2 craft orb-value --file ring.txt --equip-slot "Ring 1" --orb "Chaos Orb" [--omen "Omen of Whittling"] --slot main --json` | 以已加载角色穿上粘贴装备为基准，按权重评估最多 60 种词缀档位中值。DPS/EHP 变化期望与 P10/P50/P90、提升概率及抗性、属性或精魂缺口恶化风险均按已测概率计算，未覆盖部分见 `unmodeled_mass`。 |
 | **做装练习** | `poe2_craft_next(session="lab", base="Gold Ring", ilvl=82, mods=["+100 to maximum Life"], seed=7)` | `poe2 craft practice start lab --base "Gold Ring" --ilvl 82 --seed 7 --mod "+100 to maximum Life"` | 新建或重置本地练习。可重复传入已有词缀 `--mod`（MCP 用 `mods`）。无词缀默认普通，有词缀默认稀有，魔法装备指定 `--rarity magic`。 |
@@ -368,7 +420,7 @@ uv run poe2 filter restyle my_build.filter --base-only --look "暗黑金色" --o
 | **精确做装词池概率 & 防砸词规划 (`craft odds/plan`)** | ✅ | ✅ | 离线计算概率与步骤。国服成本显示版本参考价，实际价格由玩家在国服市集核对 |
 | **实时市集按 PoB2 搜提升 & `poe.ninja` 榜单** | ✅ | ⏳ 评估中 | 目前接入国际服公开只读接口；国服实时物价后续视零 Cookie 合规接口可行性持续跟进 |
 
-- **PoE2 1.0.0（瓦尔克拉斯征服者）原生支持：** 已完整集成官方 1.0 天赋树（10 职业 / 27 升华，含决斗者、暗影刺客与深渊巫妖）、118 张 1.0 机制卡片、Lua 1.0 叠加层、一键多客户端技能安装（`poe2 setup-skill`）与 Claude Desktop `.mcpb` 打包（`scripts/build_mcpb.py`），并兼容旧 `0_5` PoB2 分享码只读迁移审计。
+- **PoE2 1.0.0（瓦尔克拉斯征服者）原生支持：** 已完整集成官方 1.0 天赋树（10 职业 / 27 升华，含决斗者、暗影刺客与深渊巫妖）、158 张 1.0 机制卡片、Lua 1.0 叠加层、一键多客户端技能安装（`poe2 setup-skill`）与 Claude Desktop `.mcpb` 打包（`scripts/build_mcpb.py`），并兼容旧 `0_5` PoB2 分享码只读迁移审计。
 - **近期路线图：** 按赛季实时物价自动刷新过滤器分级、持续深化国服只读数据生态适配。
 
 ---

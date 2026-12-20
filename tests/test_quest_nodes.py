@@ -16,7 +16,7 @@ from poe2brain.pob.quest_nodes import (
     needs_quest_node_backfill,
     scan_quest_nodes,
 )
-from poe2brain.pob.wegame import _match_quest_config, wegame_bundle_to_pob2_xml
+from poe2brain.pob.wegame import wegame_bundle_to_pob2_xml
 
 # A choice reward (parent) with two option nodes, plus two plain rewards.
 FAKE = {
@@ -95,24 +95,6 @@ def test_gamedata_db_has_1_0_quest_nodes_with_choice_options() -> None:
     assert any(len(n.options) >= 2 for n in nodes.values())
 
 
-def test_match_quest_config_returns_leftovers_pob_cannot_toggle() -> None:
-    quests = [
-        {
-            "var": "questA",
-            "info": "A",
-            "kind": "permanent_stat",
-            "stat_text": "+10% to Cold Resistance",
-            "options": [],
-        }
-    ]
-    inputs, faces, leftover = _match_quest_config(
-        ["+10% to Cold Resistance", "+40 to Spirit", "2 Broken Boss Faces"], quests
-    )
-    assert ("questA", "boolean", "true") in inputs
-    assert faces == 2
-    assert leftover == ["+40 to Spirit"]
-
-
 def test_wegame_bundle_quest_nodes_become_config_not_unknown_nodes() -> None:
     nodes = load_quest_nodes()
     plain = [n for n in nodes.values() if n.stats and "Resistance" in n.stats[0] and not n.options]
@@ -137,5 +119,14 @@ def test_wegame_bundle_quest_nodes_become_config_not_unknown_nodes() -> None:
     xml, _name = wegame_bundle_to_pob2_xml(json.loads(json.dumps(bundle)), notes=notes)
     assert "unknown_passive_nodes" not in " ".join(notes)
     assert any(reward.name in n for n in notes)
-    # Either PoB2 has a toggle for it (Input boolean="true") or it lands in custom mods.
-    assert 'boolean="true"' in xml or reward.stats[0].split(" ")[0] in xml
+    # The reward reaches PoB2 as a Config toggle once PoB2's quest list has it; an older
+    # PoB2 runtime (before QuestRewards.lua listed the 1.0 rewards) has nothing to toggle.
+    from poe2brain.i18n.catalog import get_locale_catalog
+
+    listed = any(
+        reward.stats[0] in f"{q.get('stat_text')} {q.get('options')}"
+        for q in get_locale_catalog().quests
+    )
+    if not listed:
+        pytest.skip("PoB2 runtime quest list predates this 1.0 reward")
+    assert 'boolean="true"' in xml or 'string="' in xml

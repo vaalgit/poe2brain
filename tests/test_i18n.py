@@ -218,6 +218,12 @@ def test_conquerors_trade2_cn_names_modifiers_and_instills() -> None:
     assert search_trade_stats("陷阱有 #% 溢出几率重新武装")[0].trade_ids == [
         "explicit.stat_138409382"
     ]
+    assert search_trade_stats("陷阱有#%滿溢機率會於觸發後再次武裝")[0].trade_ids == [
+        "explicit.stat_138409382"
+    ]
+    assert search_trade_stats("匕首技能有 #% 的几率使发射的投射物数量翻倍")[0].trade_ids == [
+        "explicit.stat_1441405520"
+    ]
     assert search_trade_stats("配置 巨剑", domain="enchant")[0].option_value == 10048
     assert resolve_entity("穿刺之刃", category="skill") == "Impaling Blade"
     assert resolve_entity("月华碎影", category="skill") == "Moonbeam"

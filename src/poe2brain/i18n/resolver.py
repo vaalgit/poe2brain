@@ -360,10 +360,19 @@ def _resolve_to_english(
                 if aug_hit and aug_hit in catalog.augment_names:
                     return aug_hit
             elif category == "skill":
+                base_zh = norm_zh.removesuffix("辅助").removesuffix("輔助").strip()
                 skill_hit = (
                     catalog.gem_zh_to_en.get(norm_zh)
                     or catalog.gem_zh_to_en.get(cleaned)
-                    or catalog.gem_zh_to_en.get(norm_zh.removesuffix("辅助").strip())
+                    or catalog.gem_zh_to_en.get(base_zh)
+                    or next(
+                        (
+                            catalog.gem_zh_to_en[f"{base_zh} {tier}"]
+                            for tier in ("I", "II", "III")
+                            if f"{base_zh} {tier}" in catalog.gem_zh_to_en
+                        ),
+                        None,
+                    )
                     or ZH_TO_EN_ALIASES.get(norm_zh)
                     or ZH_TO_EN_ALIASES.get(cleaned)
                 )
@@ -460,11 +469,33 @@ def resolve_entity(
         en_name = _resolve_to_english(
             cleaned, category=cat, icon_url=icon_url, catalog=catalog, ilvl=ilvl
         )
+    if not en_name and contains_cjk(cleaned):
+        for direction in ("t2s", "s2t"):
+            alt = _convert_chinese_script(cleaned, direction)
+            if not alt or alt == cleaned:
+                continue
+            alt_alias = resolve_community_alias(alt, cat)
+            if alt_alias:
+                primary = alt_alias["entities"][0]
+                cat, en_name = primary["category"], primary["en"]
+                break
+            en_name = _resolve_to_english(
+                alt, category=cat, icon_url=icon_url, catalog=catalog, ilvl=ilvl
+            )
+            if en_name:
+                break
     kind = "gem" if category in ("gem", "gems") else cat
     # Some Japanese labels are also Chinese labels for different entities.
     if not cleaned.isascii() and (not en_name or get_preferred_language() == "ja"):
         with GamedataDB() as db:
             en_name = lookup_entity_name(db, cleaned, kind) or en_name
+            if not en_name and contains_cjk(cleaned):
+                for direction in ("s2t", "t2s"):
+                    alt = _convert_chinese_script(cleaned, direction)
+                    if alt and alt != cleaned:
+                        en_name = lookup_entity_name(db, alt, kind)
+                        if en_name:
+                            break
     if dst in NAME_LANGUAGES:
         with GamedataDB() as db:
             return lookup_entity_name(db, en_name or cleaned, kind, lang=dst)
@@ -732,6 +763,8 @@ def translate_query(db: GamedataDB, text: str, category: str | None = None) -> s
             return localized
         if text in get_locale_catalog().canonical_zh_to_en or text in ZH_TO_EN_ALIASES:
             return translate_zh_query(text)
+        if localized := resolve_entity(text, category=category):
+            return localized
     return name or translate_zh_query(text)
 
 

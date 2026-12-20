@@ -39,6 +39,15 @@ _ZH_DMG_TYPES: dict[str, str] = {
     "混沌": "Chaos",
 }
 
+_LEVEL_DEFENCES = {
+    "闪避值": "Evasion Rating",
+    "閃避值": "Evasion Rating",
+    "能量护盾上限": "maximum Energy Shield",
+    "最大能量護盾": "maximum Energy Shield",
+    "符文结界上限": "maximum Runic Ward",
+    "最大符文保護": "maximum Runic Ward",
+}
+
 # Only CN client phrasings absent from official `zh_item_modifiers` templates.
 _CN_CLIENT_MOD_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
     (
@@ -124,6 +133,14 @@ _CN_CLIENT_MOD_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
         lambda m: f"Minions Gain {m[1]}% of Physical Damage as Extra {_ZH_DMG_TYPES[m[2]]} Damage",
     ),
     # Martial Artist — Way of the Stonefist (`石拳`) transformed glove modifiers
+    (
+        re.compile(
+            r"^(?:每有\s*2\s*级玩家等级，|每\s*2\s*玩家等級)\s*\+(\d+)\s*("
+            + "|".join(_LEVEL_DEFENCES)
+            + r")$"
+        ),
+        lambda m: f"Has +{m[1]} to {_LEVEL_DEFENCES[m[2]]} per 2 player levels",
+    ),
     (
         re.compile(r"^每有一级玩家等级，\+(\d+) 闪避值$"),
         lambda m: f"Has +{m[1]} to Evasion Rating per player level",
@@ -239,6 +256,12 @@ def canonical_item_modifier(line: str) -> str:
     tags = _TAGS_RE.match(line)[0]  # type: ignore[index]
     raw_body = " ".join(line[len(tags) :].split())
 
+    if raw_body.endswith("Affinity"):
+        from poe2brain.knowledge.affinities import granted_affinity
+
+        if affinity := granted_affinity(raw_body):
+            return tags + "Grants " + affinity["name_en"]
+
     special = _translate_special_cn_line(raw_body)
     if special:
         return tags + special
@@ -286,6 +309,29 @@ def canonical_item_modifier(line: str) -> str:
         if len(matches) == 1:
             return tags + matches.pop()
 
+    # Singular-to-plural numeric fallback for CN/TW templates that only ship singular `一个额外的`
+    # (e.g. `地图包含 2 个额外的稀有宝箱` -> matches `地图包含一个额外的稀有宝箱`).
+    m_extra = re.search(r"(\d+)\s*([个個][额外額外]{2}的)", text)
+    if m_extra:
+        num_str, unit = m_extra.group(1), m_extra.group(2)
+        singular_key = (
+            text[: m_extra.start()]
+            + ("一个额外的" if unit.startswith("个") else "一個額外的")
+            + text[m_extra.end() :]
+        )
+        singular_en = templates.get(singular_key) or templates.get("".join(singular_key.split()))
+        if singular_en:
+            plural_en = re.sub(
+                r"\ban?\s+additional\b",
+                f"{num_str} additional",
+                singular_en,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            if plural_en == singular_en:
+                plural_en = re.sub(r"\b1\b", num_str, singular_en, count=1)
+            return tags + plural_en
+
     # Recursive prefixes: Bonded (`羁绊：`) and Time-Lost radius grants
     for zh_prefix, en_prefix in (
         ("羁绊：", "Bonded: "),
@@ -332,14 +378,81 @@ def canonical_item_names(first: str, base: str | None, rarity: str) -> tuple[str
     """Resolve the item nameplate without translating rare names or modifier text."""
     from poe2brain.knowledge.db import GamedataDB
 
+    catalog = get_locale_catalog()
     with GamedataDB() as db:
         if base:
-            base = lookup_entity_name(db, base, "base_item") or base
-        if rarity in ("unique", "gem"):
-            first = lookup_entity_name(db, first, rarity) or first
+            base = lookup_entity_name(db, base, "base_item") or catalog.zh_to_base.get(base, base)
+        if rarity == "unique":
+            first = (
+                catalog.zh_to_unique.get(first) or lookup_entity_name(db, first, rarity) or first
+            )
+        elif rarity == "gem":
+            first = lookup_entity_name(db, first, rarity) or catalog.zh_to_en_by_category.get(
+                "skill", {}
+            ).get(first, first)
         elif not base:
-            first = lookup_entity_name(db, first, "base_item") or first
+            first = lookup_entity_name(db, first, "base_item") or catalog.zh_to_base.get(
+                first, first
+            )
     return first, base
+
+
+_CN_PROPERTIES = {
+    "物理伤害": "Physical Damage",
+    "元素伤害": "Elemental Damage",
+    "冰霜伤害": "Cold Damage",
+    "火焰伤害": "Fire Damage",
+    "闪电伤害": "Lightning Damage",
+    "混沌伤害": "Chaos Damage",
+    "攻击速度": "Attacks per Second",
+    "每秒攻击次数": "Attacks per Second",
+    "暴击率": "Critical Hit Chance",
+    "暴击几率": "Critical Hit Chance",
+    "装填时间": "Reload Time",
+    "符文结界": "Runic Ward",
+    "符文結界": "Runic Ward",
+    "符文保護": "Runic Ward",
+    "格挡几率": "Block chance",
+    "区域等级": "Area Level",
+    "引路石阶级": "Waystone Tier",
+    "引路石等阶": "Waystone Tier",
+    "可复活次数": "Revives Available",
+    "引路石掉落几率": "Waystone Drop Chance",
+}
+_CN_DOMAINS = {
+    "破裂": "fractured",
+    "破溃": "fractured",
+    "亵渎": "desecrated",
+    "褻瀆": "desecrated",
+    "符文": "rune",
+    "基底": "implicit",
+    "固定词缀": "implicit",
+    "固定詞綴": "implicit",
+    "固有": "implicit",
+    "附魔": "enchant",
+    "工艺": "crafted",
+    "工藝": "crafted",
+    "已工艺": "crafted",
+    "已工藝": "crafted",
+}
+_CN_REQ_KEYS = {
+    "等级": "Level",
+    "等級": "Level",
+    "力量": "Str",
+    "敏捷": "Dex",
+    "智慧": "Int",
+    "智力": "Int",
+}
+
+
+def _zh_requirements(text: str) -> str:
+    attrs = {}
+    for key, attr in _CN_REQ_KEYS.items():
+        if m := re.search(rf"{key}\s*[:：]?\s*(\d+)|(\d+)\s*{key}", text):
+            attrs[attr] = m[1] or m[2]
+    parts = [f"Level {attrs['Level']}"] if "Level" in attrs else []
+    parts.extend(f"{attrs[k]} {k}" for k in ("Str", "Dex", "Int") if k in attrs)
+    return "Requires: " + ", ".join(parts)
 
 
 def normalize_zh_item_clipboard(raw_text: str) -> str:
@@ -349,8 +462,45 @@ def normalize_zh_item_clipboard(raw_text: str) -> str:
 
     out_lines: list[str] = []
     in_header = True
-    for line in raw_text.splitlines():
+    lines = iter(raw_text.splitlines())
+    for line in lines:
         s = line.strip()
+        if not in_header and re.match(r"^需求(?:[\s:：]|等级|等級|$)", s):
+            req = s[2:].strip(" :：")
+            if not req:
+                parts = []
+                for part in lines:
+                    if part.strip() == "--------":
+                        break
+                    parts.append(part)
+                out_lines.extend([_zh_requirements(", ".join(parts)), "--------"])
+            else:
+                out_lines.append(_zh_requirements(req))
+            continue
+        if in_header and (tier := re.fullmatch(r"引路石[（(]\s*(?:阶级\s*)?(\d+)\s*阶?[）)]", s)):
+            out_lines.append(f"Waystone (Tier {tier[1]})")
+            continue
+        suffix = ""
+        s_body = s
+        if not in_header:
+            if marker := re.search(r"\s*[（(]([^（）()]+)[）)]$", s_body):
+                raw_dom = marker[1].strip()
+                domain = _CN_DOMAINS.get(raw_dom) or (
+                    raw_dom.lower()
+                    if raw_dom.lower()
+                    in ("implicit", "fractured", "desecrated", "rune", "enchant", "crafted")
+                    else None
+                )
+                if domain:
+                    suffix = f" ({domain})"
+                    s_body = s_body[: marker.start()].strip()
+        if uses := re.fullmatch(
+            r"(?:剩余|剩餘)\s*(\d+)\s*次使用(?:次数|次數)|(?:剩余|剩餘)使用(?:次数|次數)\s*[:：]\s*(\d+)",
+            s_body,
+        ):
+            use_num = uses[1] or uses[2]
+            out_lines.append(f"{use_num} uses remaining{suffix}")
+            continue
         if s == "--------":
             in_header = False
             out_lines.append(line)
@@ -393,16 +543,10 @@ def normalize_zh_item_clipboard(raw_text: str) -> str:
             if compact_k in ("精魂", "精魄"):
                 out_lines.append(f"Spirit: {val}")
                 continue
-            if compact_k == "需求":
-                val = (
-                    val.replace("等級", "Level")
-                    .replace("等级", "Level")
-                    .replace("力量", "Str")
-                    .replace("敏捷", "Dex")
-                    .replace("智慧", "Int")
-                    .replace("智力", "Int")
-                )
-                out_lines.append(f"Requires: {val}" if val else "Requirements:")
+            if compact_k in _CN_PROPERTIES:
+                if compact_k.endswith("伤害"):
+                    val = re.sub(r"(?<=\d)\s*(?:至|到|–|—)\s*(?=\d)", "-", val)
+                out_lines.append(f"{_CN_PROPERTIES[compact_k]}: {val}")
                 continue
             if compact_k in ("等級", "等级"):
                 out_lines.append(f"Level: {val}")
@@ -429,27 +573,9 @@ def normalize_zh_item_clipboard(raw_text: str) -> str:
             out_lines.append(ZH_TO_EN_ALIASES[s])
             continue
 
-        # Normalize mod tags such as (破裂) / (褻瀆) / (符文) / (基底) / (已工藝)
-        norm_line = (
-            line.replace("(破裂)", "(fractured)")
-            .replace("（破裂）", "(fractured)")
-            .replace("(褻瀆)", "(desecrated)")
-            .replace("(亵渎)", "(desecrated)")
-            .replace("（亵渎）", "(desecrated)")
-            .replace("(符文)", "(rune)")
-            .replace("（符文）", "(rune)")
-            .replace("(固定詞綴)", "(implicit)")
-            .replace("(基底)", "(implicit)")
-            .replace("(附魔)", "(enchant)")
-            .replace("(已工藝)", "(crafted)")
-            .replace("（已工藝）", "(crafted)")
-            .replace("(已工艺)", "(crafted)")
-            .replace("（已工艺）", "(crafted)")
-            .replace("(工藝)", "(crafted)")
-            .replace("（工藝）", "(crafted)")
-            .replace("(工艺)", "(crafted)")
-            .replace("（工艺）", "(crafted)")
-        )
-        out_lines.append(norm_line)
+        if in_header:
+            out_lines.append(line)
+            continue
+        out_lines.append(canonical_item_modifier(s_body) + suffix)
 
     return "\n".join(out_lines)

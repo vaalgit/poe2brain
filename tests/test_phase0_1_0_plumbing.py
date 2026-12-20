@@ -65,6 +65,7 @@ from poe2brain.trade.item_parser import (
     ITEM_CLASS_TO_CATEGORY,
     parse_clipboard_item,
     resolve_slot_or_category,
+    resolve_trade_category,
 )
 from poe2brain.trade.link_builder import _TRADE_CAT_TO_MOD_SLUGS, build_trade_link
 
@@ -482,8 +483,8 @@ def test_trade_item_parser_and_link_builder_1_0_plumbing(
         ("crest shield", "armour.shield"),
         ("round shield", "armour.shield"),
         ("targe", "armour.shield"),
-        ("trap", "weapon"),
-        ("traptool", "weapon"),
+        ("trap", "weapon.trap"),
+        ("traptool", "weapon.trap"),
         ("charm 4", "flask.charm"),
         ("charm 5", "flask.charm"),
         ("charm 6", "flask.charm"),
@@ -491,7 +492,7 @@ def test_trade_item_parser_and_link_builder_1_0_plumbing(
         ("纹章盾", "armour.shield"),
         ("圆盾", "armour.shield"),
         ("轻盾", "armour.buckler"),
-        ("陷阱", "weapon"),
+        ("陷阱", "weapon.trap"),
     ):
         assert resolve_slot_or_category(alias) == expected
 
@@ -499,6 +500,13 @@ def test_trade_item_parser_and_link_builder_1_0_plumbing(
         assert ic in ITEM_CLASS_TO_CATEGORY
     assert ITEM_CLASS_TO_CATEGORY["Targes"] == ("Targe", "armour.shield")
     assert ITEM_CLASS_TO_CATEGORY["Round Shields"] == ("Targe", "armour.shield")
+    assert ITEM_CLASS_TO_CATEGORY["Traps"] == ("Trap", "weapon.trap")
+    assert EE2_CATEGORY_TO_TRADE["TrapTool"] == "weapon.trap"
+    trap = parse_clipboard_item("Item Class: Traps\nRarity: Normal\nBasket Trap\n")
+    assert resolve_trade_category(trap) == "weapon.trap"
+    for alias in ("陷阱", "Traps", "TrapTool"):
+        query = build_trade_link(category=alias, live=False).trade2_query["query"]
+        assert query["filters"]["type_filters"]["filters"]["category"]["option"] == "weapon.trap"
     for cat in ("Tower Shield", "Crest Shield", "Targe", "Round Shield", "Trap", "TrapTool"):
         assert cat in EE2_CATEGORY_TO_TRADE
     for cat in ("Tower Shield", "Crest Shield", "Targe", "Round Shield", "Trap"):

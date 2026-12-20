@@ -167,6 +167,7 @@ def version_cmd(json_output: JsonOpt = False) -> None:
         _render,
         suppress_update_notice=True,
         include_runtime_notices=False,
+        prompt_realm=False,
     )
 
 
@@ -507,6 +508,7 @@ def doctor_cmd(
         _render,
         suppress_update_notice=True,
         include_runtime_notices=False,
+        prompt_realm=False,
     )
 
 
@@ -516,19 +518,23 @@ def setup_mcp_cmd(
         typer.Option(
             "--client",
             "-c",
-            help="Target AI client(s): cursor, trae, claude, codex, cherry, all. Repeatable.",
+            help=(
+                "Repeat for cursor, trae, claude, claude-desktop, codex, antigravity, "
+                "opencode, windsurf, cherry or all."
+            ),
         ),
     ] = None,
     profile: Annotated[
         str,
         typer.Option(
             "--profile",
+            envvar="POE2BRAIN_MCP_PROFILE",
             help=(
-                "MCP profile: 'full' (61 tools) or 'core' "
-                "(22 core tools for DeepSeek/Qwen)."
+                "MCP profile: 'full' (64 tools) or 'core' "
+                "(6 core tools including poe2_module)."
             ),
         ),
-    ] = "full",
+    ] = "core",
     copy: Annotated[
         bool,
         typer.Option(
@@ -542,7 +548,7 @@ def setup_mcp_cmd(
     ] = False,
     json_output: JsonOpt = False,
 ) -> None:
-    """Zero-JSON MCP setup wizard for Cursor, Trae, Claude Code, Codex, and Cherry Studio."""
+    """Install MCP config for desktop clients or preview with --dry-run."""
     from poe2brain.setup.mcp_clients import setup_mcp_clients
 
     targets = list(client) if client else ["cursor", "cherry"]
@@ -567,9 +573,11 @@ def setup_mcp_cmd(
                 console.print(
                     f"  [bold]{name}[/bold] -> {info['path']} (written={info['written']})"
                 )
-        if "cherry" in d["clients"] or dry_run:
-            console.print("\n[dim]JSON snippet:[/dim]")
-            console.print(d["json_snippet"])
+            if dry_run and name != "cherry":
+                preview = info[0] if isinstance(info, list) else info
+                console.print(preview["snippet"], markup=False, highlight=False)
+        if "cherry" in d["clients"]:
+            console.print(d["json_snippet"], markup=False, highlight=False)
 
     _run_cli(
         json_output,
@@ -698,9 +706,10 @@ def uninstall_cmd(
         console.print(f"[bold cyan]{prefix}poe2brain uninstall summary[/bold cyan]")
         console.print(f"  MCP configs cleaned : {d['removed_mcp_configs'] or ['none']}")
         console.print(f"  Cache removed       : {d['cache_removed']} ({d['cache_dir']})")
-        console.print(
-            f"  Final step (delete repo folder): [yellow]{d['final_step_delete_repo']}[/yellow]"
-        )
+        if d["final_step_delete_repo"]:
+            console.print("  Final step (delete repo folder)", d["final_step_delete_repo"])
+        else:
+            console.print("  Remove poe2brain with the package manager used to install it.")
 
     _run_cli(
         json_output,

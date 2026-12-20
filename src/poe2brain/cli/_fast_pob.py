@@ -1102,7 +1102,7 @@ def _fast_daemon_cli_pob_exec(
     fail_on_verify_mismatch: bool = False,
 ) -> int | None:
     """Execute a high-level `poe2 pob <command>` RPC directly inside the warm PoB2 daemon."""
-    if "poe2brain.mcp_server" in sys.modules or os.name == "nt":
+    if "poe2brain.mcp" in sys.modules or os.name == "nt":
         return None
     for key in ("slot", "borrow_from"):
         if args.get(key) and os.path.isfile(
@@ -1403,7 +1403,12 @@ def _fast_pob_daemon_command(
                 "--item-file": "item_file",
                 "--item-text": "item_text",
             },
-            int_flags={"--set-quality": "set_quality", "--level": "level"},
+            int_flags={
+                "--set-quality": "set_quality",
+                "--level": "level",
+                "--main-skill-group": "main_skill_group",
+                "--main-active-skill": "main_active_skill",
+            },
             list_str_flags={
                 "--equip": "equip",
                 "--gem-edit": "gem_edit",
@@ -1714,10 +1719,19 @@ def _fast_pob_daemon_command(
         return _fast_daemon_cli_pob_exec("calc-breakdown", vals, **ctrl_kw)
 
     if sub in ("audit", "supports", "undo", "redo"):
+        flags = {"--json": "json_output"}
+        strings = {"--slot": "slot"}
+        numbers = {}
+        if sub == "supports":
+            flags["--check-only"] = "check_only"
+            strings.update({"--check-support": "check_support", "--replace-gem": "replace_gem"})
+            numbers = {
+                "--group": "group_index",
+                "--replace-slot": "replace_gem_slot",
+                "--top": "top_n",
+            }
         parsed = _fast_parse_flags(
-            rest,
-            bool_flags={"--json": "json_output"},
-            str_flags={"--slot": "slot"},
+            rest, bool_flags=flags, str_flags=strings, int_flags=numbers
         )
         if parsed is None:
             return None
@@ -1728,7 +1742,8 @@ def _fast_pob_daemon_command(
         slot_err = _fast_check_slot_exists(slot, json_output=True, **ctrl_kw)
         if slot_err is not None:
             return slot_err
-        args = {"slot": slot}
+        vals.pop("json_output")
+        args = {**vals, "slot": slot}
         if sub == "audit":
             args["full"] = full
         return _fast_daemon_cli_pob_exec(sub, args, **ctrl_kw)
@@ -1860,6 +1875,22 @@ def _fast_pob_load_guard(
                     hint="Provide a valid PoB2 share code or <PathOfBuilding2> XML export.",
                     **err_kw,
                 )
+        elif (
+            low.endswith((".xml", ".build", ".json", ".txt", ".pob"))
+            or raw.startswith(("/", "./", "../", "~/"))
+            or "\\" in raw
+            or (len(raw) >= 3 and raw[1] == ":" and raw[2] in ("/", "\\"))
+        ):
+            return _emit_fast_error_raw(
+                error_code="POE2_FILE_NOT_FOUND",
+                error_type="FileNotFoundError",
+                message=f"Build file not found: {raw}",
+                hint=(
+                    "Verify the file path exists, or pass a PoB2 share code (eN...), "
+                    "URL (pobb.in / poe.ninja), or GGG .build JSON."
+                ),
+                **err_kw,
+            )
 
     if text_to_check.startswith("{"):
         return None

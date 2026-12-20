@@ -163,7 +163,7 @@ class SlotSummaryCache:
         self.maxsize = max(1, int(maxsize))
         self._lock = threading.RLock()
         self._entries: OrderedDict[
-            tuple[str, str, bool, bool, tuple[str, ...] | None], dict[str, Any]
+            tuple[str, str, bool, bool, bool, tuple[str, ...] | None], dict[str, Any]
         ] = OrderedDict()
         self._slot_tags: dict[str, str] = {}
         self._slot_gen: dict[str, int] = {}
@@ -181,12 +181,14 @@ class SlotSummaryCache:
             self._epoch = epoch
 
     @staticmethod
-    def _variant_key(params: Mapping[str, Any]) -> tuple[bool, bool, tuple[str, ...] | None]:
+    def _variant_key(
+        params: Mapping[str, Any],
+    ) -> tuple[bool, bool, bool, tuple[str, ...] | None]:
         include_raw = params.get("includeItemRaw") is True
         include_swap = params.get("includeWeaponSwap") is True
         raw_fields = params.get("fields")
         fields_key = tuple(str(f) for f in raw_fields) if isinstance(raw_fields, list) else None
-        return include_raw, include_swap, fields_key
+        return include_raw, include_swap, params.get("includeLockedNodes") is True, fields_key
 
     def _xml_key_locked(self, slot: str) -> str:
         tag = self._slot_tags.get(slot)
@@ -275,11 +277,11 @@ class SlotSummaryCache:
                 return
             if rekey_existing:
                 rebuilt: OrderedDict[
-                    tuple[str, str, bool, bool, tuple[str, ...] | None], dict[str, Any]
+                    tuple[str, str, bool, bool, bool, tuple[str, ...] | None], dict[str, Any]
                 ] = OrderedDict()
                 for k, v in self._entries.items():
                     if k[0] == slot:
-                        rebuilt[(slot, tag, k[2], k[3], k[4])] = v
+                        rebuilt[(slot, tag, *k[2:])] = v
                     else:
                         rebuilt[k] = v
                 self._entries = rebuilt

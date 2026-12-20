@@ -19,27 +19,11 @@ from poe2brain.config import REPO_ROOT
 CORE_MCP_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "poe2_status",
-        "poe2_init",
         "poe2_search_knowledge",
-        "poe2_explain_mechanic",
-        "poe2_regex",
-        "poe2_pob_import_local",
-        "poe2_pob_load",
-        "poe2_pob_export",
         "poe2_pob_audit",
-        "poe2_pob_supports",
-        "poe2_pob_optimize_runes",
-        "poe2_currency_price",
-        "poe2_parse_item",
         "poe2_trade_link",
-        "poe2_find_upgrades",
-        "poe2_plan_upgrades",
-        "poe2_triage_dump",
-        "poe2_craft_plan",
         "poe2_ninja_search",
-        "poe2_filter_generate",
-        "poe2_filter_restyle",
-        "poe2_filter_validate",
+        "poe2_module",
     }
 )
 
@@ -47,6 +31,8 @@ SUPPORTED_MCP_CLIENTS: tuple[str, ...] = (
     "cursor",
     "trae",
     "claude",
+    "claude-desktop",
+    "opencode",
     "codex",
     "antigravity",
     "windsurf",
@@ -94,7 +80,7 @@ def _posix_path_str(path: Path) -> str:
 def build_mcp_server_entry(
     repo_dir: Path | None = None,
     *,
-    profile: str = "full",
+    profile: str = "core",
     uv_path: str | None = None,
 ) -> dict[str, Any]:
     """Build a canonical STDIO MCP server definition for `poe2brain`."""
@@ -106,9 +92,19 @@ def build_mcp_server_entry(
     uv_cmd = resolve_uv_executable(uv_path)
     if os.name == "nt":
         uv_cmd = Path(uv_cmd).as_posix() if "\\" in uv_cmd else uv_cmd
-    args = ["--directory", _posix_path_str(root), "run", "poe2brain-mcp"]
-    if profile != "full":
-        args.extend(["--profile", profile])
+    if repo_dir is not None or (root / "pyproject.toml").is_file():
+        args = ["--directory", _posix_path_str(root), "run", "poe2brain-mcp"]
+    else:
+        from poe2brain.setup.updater import detect_package_manager
+
+        server = Path(sys.executable).with_name(
+            "poe2brain-mcp.exe" if os.name == "nt" else "poe2brain-mcp"
+        )
+        if server.is_file() and detect_package_manager() != "uvx":
+            uv_cmd, args = server.as_posix(), []
+        else:
+            args = ["tool", "run", "--from", "poe2brain", "poe2brain-mcp"]
+    args.extend(["--profile", profile])
     return {
         "command": uv_cmd,
         "args": args,
@@ -120,7 +116,10 @@ def _client_config_paths(home: Path | None = None) -> dict[str, list[Path]]:
     h = (home or Path.home()).resolve()
     is_win = os.name == "nt"
     is_mac = sys.platform == "darwin"
-    appdata = Path(os.environ.get("APPDATA", str(h / "AppData" / "Roaming")))
+    appdata = h / "AppData" / "Roaming"
+    if home is None:
+        appdata = Path(os.environ.get("APPDATA", appdata))
+    support = appdata if is_win else h / ("Library/Application Support" if is_mac else ".config")
 
     if is_win:
         trae_paths = [
@@ -143,14 +142,16 @@ def _client_config_paths(home: Path | None = None) -> dict[str, list[Path]]:
         "cursor": [h / ".cursor" / "mcp.json"],
         "trae": trae_paths,
         "claude": [h / ".claude.json"],
+        "claude-desktop": [support / "Claude" / "claude_desktop_config.json"],
+        "opencode": [h / ".config" / "opencode" / "opencode.json"],
         "codex": [h / ".codex" / "config.toml"],
-        "antigravity": [h / ".gemini" / "antigravity" / "mcp_config.json"],
+        "antigravity": [h / ".gemini" / "config" / "mcp_config.json"],
         "windsurf": [h / ".codeium" / "windsurf" / "mcp_config.json"],
     }
 
 
 def _merge_json_mcp_file(
-    path: Path, entry: dict[str, Any], *, dry_run: bool = False
+    path: Path, entry: dict[str, Any], *, key: str = "mcpServers", dry_run: bool = False
 ) -> dict[str, Any]:
     existing: dict[str, Any] = {}
     if path.is_file():
@@ -161,10 +162,9 @@ def _merge_json_mcp_file(
                 raise ValueError(f"{path} is not a JSON object")
             existing = parsed
 
-    servers = existing.get("mcpServers")
+    servers = existing.setdefault(key, {})
     if not isinstance(servers, dict):
-        servers = {}
-        existing["mcpServers"] = servers
+        raise ValueError(f"{path} has a non-object {key} section")
     servers["poe2brain"] = entry
 
     if not dry_run:
@@ -173,7 +173,7 @@ def _merge_json_mcp_file(
     return {"path": str(path), "written": not dry_run, "format": "json"}
 
 
-def _remove_json_mcp_entry(path: Path, *, dry_run: bool = False) -> bool:
+def _remove_json_mcp_entry(path: Path, *, key: str = "mcpServers", dry_run: bool = False) -> bool:
     if not path.is_file():
         return False
     raw = path.read_text(encoding="utf-8").strip()
@@ -183,7 +183,7 @@ def _remove_json_mcp_entry(path: Path, *, dry_run: bool = False) -> bool:
         data = json.loads(raw)
     except json.JSONDecodeError:
         return False
-    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    servers = data.get(key) if isinstance(data, dict) else None
     if not isinstance(servers, dict) or "poe2brain" not in servers:
         return False
     del servers["poe2brain"]
@@ -274,7 +274,7 @@ def detect_installed_clients(home: Path | None = None) -> dict[str, dict[str, An
 def setup_mcp_clients(
     clients: list[str],
     *,
-    profile: str = "full",
+    profile: str = "core",
     repo_dir: Path | None = None,
     uv_path: str | None = None,
     home: Path | None = None,
@@ -288,9 +288,7 @@ def setup_mcp_clients(
         if name == "cherry-studio":
             name = "cherry"
         if name == "all":
-            normalized.extend(
-                ["cursor", "trae", "claude", "codex", "antigravity", "windsurf", "cherry"]
-            )
+            normalized.extend(SUPPORTED_MCP_CLIENTS)
         elif name in SUPPORTED_MCP_CLIENTS:
             normalized.append(name)
         else:
@@ -333,24 +331,39 @@ def setup_mcp_clients(
         else:
             chosen = [target_paths[0]]
 
+        key = "mcp" if client == "opencode" else "mcpServers"
+        definition = (
+            {"type": "local", "command": [entry["command"], *entry["args"]]}
+            if client == "opencode"
+            else entry
+        )
+        snippet = (
+            _format_codex_toml_block(entry)
+            if client == "codex"
+            else json.dumps({key: {"poe2brain": definition}}, indent=2, ensure_ascii=False)
+        )
+        if len(deduped) == 1 and client == "opencode":
+            json_snippet = snippet
         written_list = []
         for p in chosen:
             if client == "codex":
                 written_list.append(_merge_codex_toml_file(p, entry, dry_run=dry_run))
             else:
-                written_list.append(_merge_json_mcp_file(p, entry, dry_run=dry_run))
+                written_list.append(_merge_json_mcp_file(p, definition, key=key, dry_run=dry_run))
+            if dry_run:
+                written_list[-1]["snippet"] = snippet
         results[client] = written_list[0] if len(written_list) == 1 else written_list
 
     clipboard_ok = False
     if copy_clipboard and not dry_run and "cherry" not in results:
-        clipboard_ok = _copy_to_clipboard(json_snippet)
+        clipboard_ok = _copy_to_clipboard(snippet if len(deduped) == 1 else json_snippet)
 
-    from poe2brain.mcp_server import _MCP_TOOL_REGISTRY
+    from poe2brain.mcp.catalog import TOOL_MODULES
 
     return {
         "ok": True,
         "profile": profile,
-        "tool_count": len(CORE_MCP_TOOL_NAMES) if profile == "core" else len(_MCP_TOOL_REGISTRY),
+        "tool_count": len(CORE_MCP_TOOL_NAMES) if profile == "core" else len(TOOL_MODULES),
         "dry_run": dry_run,
         "entry": entry,
         "json_snippet": json_snippet,

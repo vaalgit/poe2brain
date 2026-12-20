@@ -363,6 +363,7 @@ return function(ctx)
 				confirmed = self.confirmed and "true" or nil,
 				preserveQuestRewards = self.preserveQuestRewards and "true" or nil,
 				unresolvedEquipment = joinPipeList(self.unresolvedEquipment),
+				unresolvedSkills = joinPipeList(self.unresolvedSkills),
 				unplacedChakraRunes = joinPipeList(self.unplacedChakraRunes),
 				ambiguousGrantedSkills = joinPipeList(self.ambiguousGrantedSkills),
 				unmodeled10Elements = joinPipeList(self.unmodeled10Elements),
@@ -370,7 +371,7 @@ return function(ctx)
 			}
 		end
 		if cur.sourceSocketGroup or cur.confirmed or cur.preserveQuestRewards
-			or cur.unresolvedEquipment or cur.unplacedChakraRunes or cur.ambiguousGrantedSkills
+			or cur.unresolvedEquipment or cur.unresolvedSkills or cur.unplacedChakraRunes or cur.ambiguousGrantedSkills
 			or cur.unmodeled10Elements or cur.renamedGems10 then
 			build.savers.Poe2Brain = cur
 		else
@@ -399,13 +400,14 @@ return function(ctx)
 		build.viewMode = "NOTES"
 		local remap = ctx.bindImportedGrantedSkills()
 		local unmodeled, renamed
-		local sourceGroup, confirmed, unresolvedEq, unplacedChakra, ambiguousGrants, preserveQuestRewards
+		local sourceGroup, confirmed, unresolvedEq, unresolvedSk, unplacedChakra, ambiguousGrants, preserveQuestRewards
 		for _, node in ipairs(build.xmlSectionList) do
 			if node.elem == "Poe2Brain" then
 				sourceGroup = tonumber(node.attrib.sourceSocketGroup)
 				confirmed = node.attrib.confirmed == "true"
 				preserveQuestRewards = node.attrib.preserveQuestRewards == "true"
 				unresolvedEq = splitPipeList(node.attrib.unresolvedEquipment)
+				unresolvedSk = splitPipeList(node.attrib.unresolvedSkills)
 				unplacedChakra = splitPipeList(node.attrib.unplacedChakraRunes)
 				ambiguousGrants = splitPipeList(node.attrib.ambiguousGrantedSkills)
 				unmodeled = splitPipeList(node.attrib.unmodeled10Elements)
@@ -415,13 +417,14 @@ return function(ctx)
 		-- PoB has already remapped the saved index when it merged grant groups.
 		if remap and sourceGroup then sourceGroup = remap[sourceGroup] end
 		local keepSource = (sourceGroup and (confirmed or sourceGroup ~= build.mainSocketGroup)) and sourceGroup or nil
-		if keepSource or unresolvedEq or unplacedChakra or ambiguousGrants or preserveQuestRewards or unmodeled or renamed then
+		if keepSource or unresolvedEq or unresolvedSk or unplacedChakra or ambiguousGrants or preserveQuestRewards or unmodeled or renamed then
 			local cur = build.savers.Poe2Brain or {}
 			ctx.setPoe2BrainMeta({
 				sourceSocketGroup = keepSource,
 				confirmed = confirmed or nil,
 				preserveQuestRewards = preserveQuestRewards,
 				unresolvedEquipment = unresolvedEq or cur.unresolvedEquipment,
+				unresolvedSkills = unresolvedSk or cur.unresolvedSkills,
 				unplacedChakraRunes = unplacedChakra or cur.unplacedChakraRunes,
 				ambiguousGrantedSkills = ambiguousGrants or cur.ambiguousGrantedSkills,
 				unmodeled10Elements = unmodeled or cur.unmodeled10Elements,
@@ -599,6 +602,65 @@ return function(ctx)
 		return lvl, qual
 	end
 
+	local function parseWeaponSetSegment(seg)
+		local trimmed = type(seg) == "string" and seg:match("^%s*(.-)%s*$") or ""
+		if trimmed == "" then
+			return nil, nil, nil
+		end
+		if trimmed == "both" then
+			return true, true, nil
+		end
+		local multi = trimmed:match("^weapon%s+sets?%s+([123i/%s,&]+)$")
+		if multi then
+			local s1, s2, s3 = false, false, false
+			local tokens = multi:gsub("[/,&]+", " ")
+			for tok in tokens:gmatch("%S+") do
+				if tok == "iii" or tok == "3" then
+					s3 = true
+				elseif tok == "ii" or tok == "2" then
+					s2 = true
+				elseif tok == "i" or tok == "1" then
+					s1 = true
+				end
+			end
+			if s1 or s2 or s3 then
+				return s1, s2, s3
+			end
+		end
+		return nil, nil, nil
+	end
+
+	local function parseAdditionalTextWeaponSets(text, explicitWeaponSet)
+		if explicitWeaponSet ~= nil then
+			local wsNum = tonumber(explicitWeaponSet)
+			if wsNum == 1 then
+				return true, false, false
+			elseif wsNum == 2 then
+				return false, true, false
+			elseif wsNum == 3 then
+				return false, false, true
+			end
+		end
+		if type(text) ~= "string" or text == "" then
+			return nil, nil, nil
+		end
+		local low = text:lower()
+		-- Prefer the trailing `| ...` metadata segment over earlier author-note prose.
+		local tail = low:match("|%s*([^|]+)%s*$")
+		if tail then
+			local s1, s2, s3 = parseWeaponSetSegment(tail)
+			if s1 ~= nil or s2 ~= nil or s3 ~= nil then
+				return s1, s2, s3
+			end
+		end
+		-- Next check if the entire string is a standalone weapon-set annotation.
+		local s1, s2, s3 = parseWeaponSetSegment(low)
+		if s1 ~= nil or s2 ~= nil or s3 ~= nil then
+			return s1, s2, s3
+		end
+		return nil, nil, nil
+	end
+
 	local function reconstructItemRawFromBuildNote(noteText)
 		if type(noteText) ~= "string" or noteText == "" then
 			return nil
@@ -611,12 +673,12 @@ return function(ctx)
 		local rarity = "RARE"
 		local firstTag = noteText:match("^<([^>]+)>")
 		if firstTag then
-			local low = firstTag:lower()
+			local low = firstTag:lower():gsub("%s+", "")
 			if low:find("unique") or low:find("af6025") or low:find("175,96,37") then
 				rarity = "UNIQUE"
 			elseif low:find("magic") or low:find("8888ff") or low:find("136,136,255") then
 				rarity = "MAGIC"
-			elseif low:find("normal") or low:find("c8c8c8") then
+			elseif low:find("normal") or low:find("c8c8c8") or low:find("200,200,200") then
 				rarity = "NORMAL"
 			end
 		end
@@ -642,12 +704,33 @@ return function(ctx)
 			return nil
 		end
 		-- Check whether line 1 or line 2 is a known PoE2 base item
+		local baseTable = ctx.build.data.itemBasesByName or ctx.build.data.itemBases
 		local baseIdx = nil
 		for i = 1, math.min(3, #lines) do
 			if (ctx.build.data.itemBasesByName and ctx.build.data.itemBasesByName[lines[i]])
 				or (ctx.build.data.itemBases and ctx.build.data.itemBases[lines[i]]) then
 				baseIdx = i
 				break
+			end
+		end
+		if not baseIdx and baseTable then
+			-- Magic items (including Flasks and Charms) carry Prefix + BaseType + Suffix on line 1.
+			local line1 = lines[1]
+			local bestLen = 0
+			for bName in pairs(baseTable) do
+				if type(bName) == "string" and #bName > bestLen and #bName <= #line1 then
+					local s, e = line1:find(bName, 1, true)
+					if s then
+						local leftOk = (s == 1) or line1:sub(s - 1, s - 1):match("%s")
+						local rightOk = (e == #line1) or line1:sub(e + 1, e + 1):match("%s")
+						if leftOk and rightOk then
+							bestLen = #bName
+						end
+					end
+				end
+			end
+			if bestLen > 0 then
+				baseIdx = 1
 			end
 		end
 		if not baseIdx then
@@ -908,6 +991,63 @@ return function(ctx)
 	ctx.minElementalMaxHit = minElementalMaxHit
 	ctx.actorDpsStat = actorDpsStat
 	ctx.stripPobColorCodes = stripPobColorCodes
+	local function indexUniqueTemplates(uniquesTable)
+		-- Index PoB's raw templates deterministically by canonical sorted (title, baseName)
+		-- composite key so same-name uniques on different bases never overwrite each other
+		-- in Lua hash order, while preserving a deterministic single-key title fallback.
+		ctx.uniqueText = {}
+		ctx.uniqueTextByComposite = {}
+		if type(uniquesTable) ~= "table" then
+			return
+		end
+		local collectedUniques = {}
+		for _, group in pairs(uniquesTable) do
+			if type(group) == "table" then
+				for _, raw in pairs(group) do
+					if type(raw) == "string" then
+						local title, baseName = nil, nil
+						for line in raw:gmatch("[^\r\n]+") do
+							local trimmed = line:match("^%s*(.-)%s*$")
+							if trimmed ~= "" then
+								if not title then
+									title = trimmed
+								else
+									baseName = trimmed
+									break
+								end
+							end
+						end
+						if title then
+							collectedUniques[#collectedUniques + 1] = {
+								title = title,
+								baseName = baseName or "",
+								raw = raw,
+							}
+						end
+					end
+				end
+			end
+		end
+		table.sort(collectedUniques, function(a, b)
+			if a.title ~= b.title then return a.title < b.title end
+			if a.baseName ~= b.baseName then return a.baseName < b.baseName end
+			return a.raw < b.raw
+		end)
+		for _, entry in ipairs(collectedUniques) do
+			local compKey = entry.title .. "|" .. entry.baseName
+			if ctx.uniqueTextByComposite[compKey] == nil then
+				ctx.uniqueTextByComposite[compKey] = entry.raw
+			end
+			if entry.baseName ~= "" and ctx.uniqueText[compKey] == nil then
+				ctx.uniqueText[compKey] = entry.raw
+			end
+			if ctx.uniqueText[entry.title] == nil then
+				ctx.uniqueText[entry.title] = entry.raw
+			end
+		end
+	end
+
+	ctx.indexUniqueTemplates = indexUniqueTemplates
 	ctx.padBase64 = padBase64
 	ctx.getTradeStatTextMap = getTradeStatTextMap
 	ctx.DEFAULT_SLOT_BASES = DEFAULT_SLOT_BASES
@@ -933,6 +1073,7 @@ return function(ctx)
 	ctx.buildStringIdMap = buildStringIdMap
 	ctx.findGemDataByIdentifier = findGemDataByIdentifier
 	ctx.parseAdditionalTextLevelQuality = parseAdditionalTextLevelQuality
+	ctx.parseAdditionalTextWeaponSets = parseAdditionalTextWeaponSets
 	ctx.reconstructItemRawFromBuildNote = reconstructItemRawFromBuildNote
 	ctx.applyCharacterOptions = applyCharacterOptions
 	ctx.replaceSlotBuild = replaceSlotBuild

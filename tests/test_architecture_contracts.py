@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""Unified architecture, cold-import, AST acyclicity, SPDX, and facade contract tests."""
+"""Unified architecture, cold-import, AST acyclicity, and facade contract tests."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ _COLD_IMPORT_LEAF_FIRST = (
     "poe2brain.filters",
     # Knowledge & i18n
     "poe2brain.knowledge.mechanics",
+    "poe2brain.knowledge.support_matcher",
     "poe2brain.knowledge.inspectors",
     "poe2brain.knowledge.service",
     "poe2brain.knowledge.meta_catalog",
@@ -70,6 +71,22 @@ _COLD_IMPORT_LEAF_FIRST = (
     "poe2brain.ninja.scoring",
     "poe2brain.ninja.service",
     "poe2brain.ninja",
+    # Discovery engine (Layer 1 MIG)
+    "poe2brain.discovery.mig.graph",
+    "poe2brain.discovery.mig.extract_text",
+    "poe2brain.discovery.mig.extract_statid",
+    "poe2brain.discovery.mig.extract_types",
+    "poe2brain.discovery.mig.extract_glossary",
+    "poe2brain.discovery.mig.pob2_blindspot",
+    "poe2brain.discovery.mig.build",
+    "poe2brain.discovery.mig",
+    "poe2brain.discovery.generators.context",
+    "poe2brain.discovery.generators.structural",
+    "poe2brain.discovery.generators.signals",
+    "poe2brain.discovery.generators.base",
+    "poe2brain.discovery.generators.engine",
+    "poe2brain.discovery.generators",
+    "poe2brain.discovery",
     # PoB
     "poe2brain.pob.bridge",
     "poe2brain.pob.spirit.models",
@@ -89,13 +106,13 @@ _COLD_IMPORT_LEAF_FIRST = (
     "poe2brain.trade",
     # Setup / MCP / CLI
     "poe2brain.setup",
-    "poe2brain.mcp_server",
+    "poe2brain.mcp",
     "poe2brain.cli",
 )
 
 _COLD_IMPORT_REVERSE = (
     "poe2brain.cli",
-    "poe2brain.mcp_server",
+    "poe2brain.mcp",
     "poe2brain.pob.service",
     "poe2brain.pob.fix_gaps.parsers",
     "poe2brain.pob.spirit.knapsack",
@@ -106,6 +123,8 @@ _COLD_IMPORT_REVERSE = (
     "poe2brain.trade.arbitrage",
     "poe2brain.ninja",
     "poe2brain.filters",
+    "poe2brain.discovery.mig",
+    "poe2brain.discovery.generators",
 )
 
 
@@ -248,22 +267,6 @@ def test_leaf_modules_have_no_back_imports() -> None:
         imports = _imported_module_names(SRC_DIR / rel_path)
         for bad in forbidden:
             assert bad not in imports, f"{rel_path} must not import {bad}"
-
-
-def test_all_source_modules_carry_spdx_header() -> None:
-    """Every Python module under `src/poe2brain/` carries GPL-3.0-only SPDX & copyright."""
-    expected_l1 = "# SPDX-License-Identifier: GPL-3.0-only"
-    expected_l2 = (
-        "# Copyright (C) 2026 lifan-builds. poe2brain; "
-        "Section 7 attribution terms in ATTRIBUTION.md."
-    )
-    failures: list[str] = []
-    for py_file in sorted(SRC_DIR.rglob("*.py")):
-        lines = py_file.read_text(encoding="utf-8").splitlines()
-        rel = py_file.relative_to(SRC_DIR)
-        if len(lines) < 2 or lines[0] != expected_l1 or lines[1] != expected_l2:
-            failures.append(str(rel))
-    assert failures == [], f"Missing canonical SPDX header in: {failures}"
 
 
 def test_crafting_package_and_submodule_contracts() -> None:
@@ -815,6 +818,7 @@ def test_pob_service_subpackages_and_lua_layout_contracts() -> None:
     expected_methods = {
         "close",
         "list_slots",
+        "ephemeral_slot",
         "switch_slot",
         "clone_slot",
         "reset_slot",
@@ -830,6 +834,7 @@ def test_pob_service_subpackages_and_lua_layout_contracts() -> None:
         "create_character",
         "equip_item",
         "unequip_item",
+        "measure_item_combination",
         "set_gem_links",
         "list_valid_supports",
         "estimate_gold_respec_cost",

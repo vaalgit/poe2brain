@@ -33,7 +33,7 @@ from poe2brain.crafting.hypergraph.models import (
 )
 from poe2brain.crafting.hypergraph.policy_solver import _PolicySolverMixin
 from poe2brain.crafting.hypergraph.transitions import _TransitionsMixin
-from poe2brain.crafting.mdp_solver import PriceBook
+from poe2brain.crafting.mdp_solver import PriceBook, transfer_preview
 from poe2brain.crafting.pool import (
     BaseItemEntry,
     CraftingState,
@@ -87,6 +87,7 @@ def plan_craft_v2(
     n_sims: int = 2500,
     seed: int = 42,
     use_fallback_prices: bool = True,
+    exploit_mode: bool = False,
 ) -> CraftPlanV2Result:
     """Solve a PoE2 Hypergraph SSP v2 craft plan with `--want`, `--flex`, and `--jackpot`."""
     wants = [w.strip() for w in want_mods if w and w.strip()]
@@ -103,7 +104,9 @@ def plan_craft_v2(
     if isinstance(starting_state, CraftingState):
         init_state = starting_state.clone()
     elif isinstance(starting_state, ParsedItem):
-        init_state = engine.parse_state_from_item(starting_state)
+        from poe2brain.crafting.steps import rolled_state
+
+        init_state = rolled_state(engine, starting_state)
     else:
         b_entry = base if isinstance(base, BaseItemEntry) else engine.resolve_base(base)
         init_state = CraftingState(base=b_entry, ilvl=ilvl, rarity=ItemRarity.NORMAL)
@@ -116,7 +119,7 @@ def plan_craft_v2(
         use_fallback_prices=use_fallback_prices,
     )
 
-    want_specs = [engine.resolve_target(slug, w, eff_ilvl) for w in wants]
+    want_specs = [engine.resolve_item_target(init_state, w) for w in wants]
 
     flex_raw_groups: list[tuple[int, str, list[TargetSpec]]] = []
     for f_expr in flexes:
@@ -200,6 +203,7 @@ def plan_craft_v2(
         can_restart=can_restart,
         use_fallback_prices=use_fallback_prices,
         init_state=init_state,
+        exploit_mode=exploit_mode,
     )
     sol, profiles = solver.solve_all_profiles(n_sims=n_sims, seed=seed)
     opt_prof = profiles["optimal_ev"]
@@ -282,6 +286,9 @@ def plan_craft_v2(
         )
 
     return CraftPlanV2Result(
+        fracture_transfer=transfer_preview(
+            engine, init_state, solver.atom_specs, price_book, exploit_mode
+        ),
         base_type=init_state.base.name,
         base_group_slug=slug,
         item_level=eff_ilvl,

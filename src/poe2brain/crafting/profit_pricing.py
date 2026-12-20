@@ -102,8 +102,7 @@ def quote_craft_market(
             "warnings": result.warnings,
             "query": result.trade2_query,
         }
-    # These operations require existing modifiers. Their outcome probabilities
-    # are unknown, so keep the unit quotes separate from the clean-base policy.
+    # Return the unit quotes even when the chosen policy does not use a mark or Flux.
     optional = {}
     for lever in engine.list_levers():
         op = engine.kernel.operator_for(lever)
@@ -122,8 +121,8 @@ def quote_craft_market(
                 optional[lever.name] = prices.get(lever.name)
     quotes["optional_currency_exalted"] = optional
     quotes["scope"] = (
-        "Mark and flux unit prices are separate from expected cost. "
-        "They require eligible modifiers and have no modeled outcome probabilities."
+        "Expected cost includes only actions in the chosen policy. "
+        "Bloodforged outcomes have no synced weights."
     )
     return quotes
 

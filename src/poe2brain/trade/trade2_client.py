@@ -62,6 +62,32 @@ _NUMBER_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
 _JEWELRY_KEYWORDS = ("amulet", "ring", "belt")
 
 
+def with_trade_status(
+    query: Mapping[str, Any],
+    *,
+    status_option: str | None = None,
+    securable_only: bool | None = None,
+) -> dict[str, Any]:
+    """Use the same Instant Buyout default for HTTP requests and browser links."""
+    embedded = query.get("status")
+    if isinstance(embedded, Mapping):
+        embedded = embedded.get("option")
+    if securable_only is True:
+        status = "securable"
+    elif status_option is not None:
+        status = status_option
+    elif securable_only is False and embedded in (None, "securable"):
+        status = "available"
+    else:
+        status = embedded or "securable"
+    if status not in VALID_STATUS_OPTIONS:
+        raise ValueError(
+            f"Invalid trade2 status.option {status!r}; "
+            f"expected one of {sorted(VALID_STATUS_OPTIONS)}"
+        )
+    return {**query, "status": {"option": status}}
+
+
 def build_trade_url(
     league: str,
     query_id: str,
@@ -139,6 +165,7 @@ def parse_structured_mods(item_obj: Mapping[str, Any]) -> list[ParsedMod]:
     """
     mod_sections: tuple[tuple[str, ModDomain], ...] = (
         ("enchantMods", ModDomain.ENCHANT),
+        ("corruptedMods", ModDomain.CORRUPTED),
         ("runeMods", ModDomain.RUNE),
         ("implicitMods", ModDomain.IMPLICIT),
         ("fracturedMods", ModDomain.FRACTURED),
@@ -254,11 +281,20 @@ def parse_fetch_item(item_obj: Mapping[str, Any]) -> ParsedItem:
         strip_wiki_markup(str(item_obj.get("baseType") or item_obj.get("typeLine") or "")).strip()
         or "Unknown Base"
     )
-    rarity_raw = str(item_obj.get("rarity") or "Rare").strip()
-    try:
-        rarity = ItemRarity(rarity_raw.lower())
-    except ValueError:
-        rarity = ItemRarity.UNIQUE if rarity_raw.lower() == "uniquefoil" else ItemRarity.RARE
+    raw_rarity_val = item_obj.get("rarity")
+    rarity_raw = str(raw_rarity_val).strip() if raw_rarity_val is not None else ""
+    if not rarity_raw and item_obj.get("frameType") == 4:
+        rarity = ItemRarity.GEM
+    else:
+        try:
+            rarity = ItemRarity((rarity_raw or "Rare").lower())
+        except ValueError:
+            if item_obj.get("frameType") == 4:
+                rarity = ItemRarity.GEM
+            elif rarity_raw.lower() == "uniquefoil":
+                rarity = ItemRarity.UNIQUE
+            else:
+                rarity = ItemRarity.RARE
 
     ilvl = int(item_obj["ilvl"]) if isinstance(item_obj.get("ilvl"), (int, float)) else None
     identified = bool(item_obj.get("identified", True))
@@ -278,11 +314,43 @@ def parse_fetch_item(item_obj: Mapping[str, Any]) -> ParsedItem:
         ParsedMod(raw_text=line, domain=ModDomain.SKILL, affix_side=AffixSide.SKILL)
         for line in skill_lines
     )
-    rune_sockets = extract_rune_sockets(item_obj)
+    raw_socks = item_obj.get("sockets")
+    if rarity == ItemRarity.GEM:
+        rune_sockets = 0
+        gem_sockets = (
+            len(raw_socks)
+            if isinstance(raw_socks, Sequence) and not isinstance(raw_socks, (str, bytes))
+            else None
+        )
+    else:
+        rune_sockets = extract_rune_sockets(item_obj)
+        gem_sockets = None
 
     pdps = _safe_float(ext.get("pdps"))
     edps = _safe_float(ext.get("edps"))
     dps = _safe_float(ext.get("dps"))
+    aps = props.get("aps")
+    phys_avg = props.get("phys_avg")
+    ele_avg = props.get("ele_avg")
+    chaos_avg = props.get("chaos_avg")
+    has_dmg_props = (
+        aps is not None and aps > 0 and any(v is not None for v in (phys_avg, ele_avg, chaos_avg))
+    )
+    chaos_dps: float | None = None
+    if has_dmg_props:
+        if pdps is None and phys_avg is not None:
+            pdps = round(phys_avg * aps, 2)
+        if edps is None and ele_avg is not None:
+            edps = round(ele_avg * aps, 2)
+        if chaos_avg is not None:
+            chaos_dps = round(chaos_avg * aps, 2)
+    dps = derive_complete_total_dps(
+        pdps,
+        edps,
+        dps,
+        chaos_dps=chaos_dps,
+        has_damage_props=has_dmg_props,
+    )
 
     return ParsedItem(
         item_class=props.get("item_class"),
@@ -307,6 +375,7 @@ def parse_fetch_item(item_obj: Mapping[str, Any]) -> ParsedItem:
         reload_time=props.get("reload_time"),
         rune_sockets=rune_sockets,
         gem_level=props.get("gem_level"),
+        gem_sockets=gem_sockets,
         requirements=reqs,
         corrupted=corrupted,
         sanctified=sanctified,
@@ -645,21 +714,6 @@ class Trade2Client:
         securable_only: bool | None,
         sort: Mapping[str, str] | None,
     ) -> dict[str, Any]:
-        if securable_only is True:
-            resolved_status = "securable"
-        elif status_option is not None:
-            resolved_status = status_option
-        elif securable_only is False:
-            resolved_status = "available"
-        else:
-            resolved_status = "securable"
-
-        if resolved_status not in VALID_STATUS_OPTIONS:
-            raise ValueError(
-                f"Invalid trade2 status.option {resolved_status!r}; "
-                f"expected one of {sorted(VALID_STATUS_OPTIONS)}"
-            )
-
         raw = dict(query) if query is not None else {}
         if "query" in raw and isinstance(raw["query"], Mapping):
             inner_query = deepcopy(raw["query"])
@@ -669,15 +723,9 @@ class Trade2Client:
             inner_query = deepcopy(raw)
         resolved_sort = dict(sort) if sort is not None else budget_sort(inner_query)
 
-        if securable_only is True or status_option is not None or "status" not in inner_query:
-            inner_query["status"] = {"option": resolved_status}
-        elif securable_only is False and inner_query.get("status") in (
-            "securable",
-            {"option": "securable"},
-        ):
-            inner_query["status"] = {"option": "available"}
-        elif isinstance(inner_query.get("status"), str):
-            inner_query["status"] = {"option": inner_query["status"]}
+        inner_query = with_trade_status(
+            inner_query, status_option=status_option, securable_only=securable_only
+        )
 
         if "stats" not in inner_query:
             inner_query["stats"] = [{"type": "and", "filters": []}]
@@ -825,7 +873,7 @@ class Trade2Client:
         want: Sequence[str] | str,
         *,
         league: str = DEFAULT_LEAGUE,
-        status_option: str = "online",
+        status_option: str = "securable",
         minimum: int | None = None,
     ) -> TradeExchangeResponse:
         body = self._prepare_exchange_body(have, want, status_option=status_option, minimum=minimum)
@@ -839,7 +887,7 @@ class Trade2Client:
         want: Sequence[str] | str,
         *,
         league: str = DEFAULT_LEAGUE,
-        status_option: str = "online",
+        status_option: str = "securable",
         minimum: int | None = None,
     ) -> TradeExchangeResponse:
         body = self._prepare_exchange_body(have, want, status_option=status_option, minimum=minimum)
@@ -860,6 +908,7 @@ class Trade2Client:
         *,
         league: str = DEFAULT_LEAGUE,
         currency_rates: Mapping[str, float] | None = None,
+        allow_economy_lookup: bool = True,
     ) -> TradeListing | None:
         listing = raw_entry.get("listing")
         item_obj = raw_entry.get("item")
@@ -883,7 +932,7 @@ class Trade2Client:
             rates_map, _ = self._resolve_currency_rates(league)
 
         unit_ex = rates_map.get(currency)
-        if unit_ex is None and "divine" in rates_map:
+        if unit_ex is None and allow_economy_lookup and "divine" in rates_map:
             try:
                 unit_ex = self._economy.convert_to_exalted(1.0, currency, league=league)
             except (httpx.HTTPError, OSError):
@@ -903,7 +952,10 @@ class Trade2Client:
         )
 
         acct_obj = listing.get("account") if isinstance(listing.get("account"), Mapping) else {}
-        account_name = str(acct_obj.get("name") or "unknown")
+        account_name = str(acct_obj.get("name") or "unknown").strip() or "unknown"
+        disc = str(acct_obj.get("discriminator") or "").strip()
+        if disc and account_name != "unknown" and "#" not in account_name:
+            account_name = f"{account_name}#{disc}"
         online = acct_obj.get("online") is not None and acct_obj.get("online") is not False
 
         parsed_item = parse_fetch_item(item_obj)
@@ -928,6 +980,22 @@ class Trade2Client:
             indexed_at=str(listing.get("indexed")) if listing.get("indexed") else None,
             pob_item_text=pob_text,
             mod_lines=mod_lines,
+            rarity=parsed_item.rarity.value,
+            quality=parsed_item.quality if parsed_item.quality > 0 else None,
+            rune_sockets=parsed_item.rune_sockets if parsed_item.rune_sockets > 0 else None,
+            gem_level=parsed_item.gem_level,
+            gem_sockets=parsed_item.gem_sockets,
+            physical_dps=parsed_item.physical_dps,
+            elemental_dps=parsed_item.elemental_dps,
+            total_dps=parsed_item.total_dps,
+            attacks_per_second=parsed_item.attacks_per_second,
+            critical_hit_chance=parsed_item.critical_hit_chance,
+            armour=parsed_item.armour,
+            evasion=parsed_item.evasion,
+            energy_shield=parsed_item.energy_shield,
+            ward=parsed_item.ward,
+            block_chance=parsed_item.block_chance,
+            spirit=parsed_item.spirit,
         )
 
     def parse_listings(
@@ -1107,6 +1175,48 @@ def _parse_requirements(raw_reqs: Any) -> ItemRequirements:
     )
 
 
+_PROP_RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)")
+
+
+def derive_complete_total_dps(
+    physical_dps: float | None,
+    elemental_dps: float | None,
+    total_dps: float | None,
+    *,
+    chaos_dps: float | None = None,
+    has_damage_props: bool = False,
+) -> float | None:
+    """Return total DPS only when explicitly present or established by complete components."""
+    if total_dps is not None:
+        return total_dps
+    if has_damage_props and any(v is not None for v in (physical_dps, elemental_dps, chaos_dps)):
+        return round((physical_dps or 0.0) + (elemental_dps or 0.0) + (chaos_dps or 0.0), 2)
+    if physical_dps is not None and elemental_dps is not None:
+        return round(physical_dps + elemental_dps + (chaos_dps or 0.0), 2)
+    return None
+
+
+def _extract_prop_damage_avg(prop: Mapping[str, Any]) -> float | None:
+    """Sum average `(lo + hi) / 2` across all range tokens in a Trade2 damage property."""
+    vals = prop.get("values")
+    if not isinstance(vals, Sequence) or isinstance(vals, (str, bytes)):
+        return None
+    total_avg = 0.0
+    found = False
+    for entry in vals:
+        raw = (
+            entry[0]
+            if isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)) and entry
+            else entry
+        )
+        if not isinstance(raw, str):
+            continue
+        for lo_s, hi_s in _PROP_RANGE_RE.findall(raw):
+            total_avg += (float(lo_s) + float(hi_s)) / 2.0
+            found = True
+    return total_avg if found else None
+
+
 def _parse_properties(raw_props: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if not isinstance(raw_props, Sequence):
@@ -1119,6 +1229,22 @@ def _parse_properties(raw_props: Any) -> dict[str, Any]:
         vals = prop.get("values")
         if idx == 0 and isinstance(vals, Sequence) and len(vals) == 0 and name_clean:
             out["item_class"] = name_clean
+            continue
+
+        if name_low == "physical damage":
+            avg = _extract_prop_damage_avg(prop)
+            if avg is not None:
+                out["phys_avg"] = avg
+            continue
+        if name_low in ("elemental damage", "fire damage", "cold damage", "lightning damage"):
+            avg = _extract_prop_damage_avg(prop)
+            if avg is not None:
+                out["ele_avg"] = out.get("ele_avg", 0.0) + avg
+            continue
+        if name_low == "chaos damage":
+            avg = _extract_prop_damage_avg(prop)
+            if avg is not None:
+                out["chaos_avg"] = out.get("chaos_avg", 0.0) + avg
             continue
 
         num = _extract_first_prop_number(prop)

@@ -56,6 +56,7 @@ pub struct HypergraphModel {
     pub tr_local_idx: Vec<i32>,
     pub tr_base_cost: Vec<f64>,
     pub tr_raw_cost: Vec<f64>,
+    // Number of clicks per edge. The existing byte ABI also accepts one-shot 0/1 graphs.
     pub tr_is_click: Vec<u8>,
     pub tr_col_prob: Vec<f64>,
     pub tr_chaos_floor: Vec<i32>,
@@ -399,11 +400,7 @@ impl HypergraphModel {
         let n_trs = self.tr_base_cost.len();
         let mut tr_eff_bc = vec![0.0f64; n_trs];
         for (tid, eff) in tr_eff_bc.iter_mut().enumerate() {
-            let click_c = if self.tr_is_click[tid] != 0 {
-                click_penalty_ex
-            } else {
-                0.0
-            };
+            let click_c = click_penalty_ex * f64::from(self.tr_is_click[tid]);
             *eff = self.tr_base_cost[tid] + click_c + collateral_penalty_ex * self.tr_col_prob[tid];
         }
 
@@ -1048,11 +1045,7 @@ impl HypergraphModel {
                             if bc >= cutoff {
                                 break;
                             }
-                            let mut q = if self.tr_is_click[tid] != 0 {
-                                bc + add_click
-                            } else {
-                                bc
-                            };
+                            let mut q = bc + add_click * f64::from(self.tr_is_click[tid]);
                             let o0 = self.out_offsets[tid] as usize;
                             let o1 = self.out_offsets[tid + 1] as usize;
                             for oi in o0..o1 {
@@ -1213,11 +1206,7 @@ impl HypergraphModel {
                         if bc >= cutoff {
                             break;
                         }
-                        let mut q = if has_add_click && self.tr_is_click[tid] != 0 {
-                            bc + add_click
-                        } else {
-                            bc
-                        };
+                        let mut q = bc + add_click * f64::from(self.tr_is_click[tid]);
                         let o0 = self.out_offsets[tid] as usize;
                         let o1 = self.out_offsets[tid + 1] as usize;
                         for oi in o0..o1 {
@@ -1431,7 +1420,7 @@ impl HypergraphModel {
                 let mut p_self = 0.0;
                 let mut sg = self.tr_base_cost[tid];
                 let mut sc = 0.0;
-                let mut sk = if self.tr_is_click[tid] != 0 { 1.0 } else { 0.0 };
+                let mut sk = f64::from(self.tr_is_click[tid]);
                 let mut sb = 0.0;
                 if n_jp > 0 {
                     s_gam.fill(0.0);
@@ -1504,7 +1493,7 @@ impl HypergraphModel {
                         mat_vals.push(1.0);
                         let mut rg = self.tr_base_cost[tid];
                         let mut rc = 0.0;
-                        let mut rk = if self.tr_is_click[tid] != 0 { 1.0 } else { 0.0 };
+                        let mut rk = f64::from(self.tr_is_click[tid]);
                         let mut rb = 0.0;
                         for (&nid_u32, &pr) in nids.iter().zip(probs.iter()) {
                             let nid = nid_u32 as usize;
@@ -1586,7 +1575,7 @@ impl HypergraphModel {
                             let (nids, probs) = self.outcomes_of(tid);
                             let mut ng = self.tr_base_cost[tid];
                             let mut nc = 0.0;
-                            let mut nk = if self.tr_is_click[tid] != 0 { 1.0 } else { 0.0 };
+                            let mut nk = f64::from(self.tr_is_click[tid]);
                             let mut nb = 0.0;
                             for (&nid_u32, &pr) in nids.iter().zip(probs.iter()) {
                                 let nid = nid_u32 as usize;

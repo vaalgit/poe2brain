@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field
 
 from poe2brain.config import DEFAULT_LEAGUE
+from poe2brain.crafting.mechanics import OperatorKind
 from poe2brain.crafting.pool import (
     CraftingMod,
     CraftingState,
@@ -21,10 +22,13 @@ from poe2brain.crafting.pool import (
 )
 from poe2brain.crafting.pool_catalog import collect_1_0_crafting_pool_warnings
 from poe2brain.models.common import AffixSide, Poe2Model, PricedReport
+from poe2brain.models.crafting import TransferBranch
 from poe2brain.models.items import ItemRarity, ItemRequirements, ModDomain, ParsedItem, ParsedMod
 from poe2brain.trade.price_snapshot import price_meta, resolve_crafting_price_snapshot
 
 if TYPE_CHECKING:
+    from poe2brain.crafting.hypergraph.models import HypergraphPlanSolution
+    from poe2brain.crafting.mdp_solver import MdpSolution
     from poe2brain.crafting.planner import CraftingPlanner
 
 __all__ = [
@@ -42,6 +46,8 @@ StopLossVerdict = Literal["already_complete", "continue", "sell_or_restart", "bu
 
 
 class CraftNextOption(Poe2Model):
+    exploit_mode: bool = False
+    transfer_branches: list[TransferBranch] | None = None
     lever_name: str
     omen_name: str | None = None
     action_label: str
@@ -442,6 +448,57 @@ def _has_irreversible_fracture_block(
     return None
 
 
+def _seasonal_options(
+    sol: MdpSolution | HypergraphPlanSolution, values: list[float]
+) -> list[CraftNextOption]:
+    """Price the exact compound edges, including each branch's continuation and restart costs."""
+    options = []
+    for edge in sol.transitions[sol.init_state_id]:
+        if edge.action_idx < 0:
+            continue
+        action = sol.actions[edge.action_idx]
+        if action.kind not in (
+            OperatorKind.FORGEMARK,
+            OperatorKind.UPGRADING_FORGEMARK,
+            OperatorKind.RESIST_FLUX,
+            OperatorKind.FRACTURE_TRANSFER,
+            OperatorKind.MARK_PREPARATION,
+        ):
+            continue
+        total = edge.cost_ex + sum(p * values[nid] for nid, p in edge.outcomes)
+        branches = action.transfer_branches
+        probability = branches[0]["probability"] if branches else dict(edge.outcomes).get(0)
+        if action.kind == OperatorKind.MARK_PREPARATION:
+            probability = 1.0
+        if not probability or not math.isfinite(total):
+            continue
+        cleanup = sum(b["probability"] * b["cleanup_cost_exalted"] for b in branches)
+        options.append(
+            CraftNextOption(
+                lever_name=action.lever.name,
+                lever_id="+".join(action.lever_ids),
+                action_label=action.label,
+                action_cost_ex=round(edge.cost_ex, 4),
+                hit_probability=probability,
+                collateral_brick_prob=0.0,
+                expected_step_cost_ex=round(
+                    edge.cost_ex + cleanup if branches else edge.cost_ex / probability, 4
+                ),
+                expected_total_cost_ex=round(total, 3),
+                exploit_mode=bool(branches),
+                transfer_branches=list(branches) or None,
+                notes=(
+                    "Direct orb chance only. Check both cleanup branches before revealing."
+                    if branches
+                    else "A missed locked roll requires a new base."
+                    if probability < 1
+                    else "Guaranteed on this starting item."
+                ),
+            )
+        )
+    return options
+
+
 def _recommend_craft_next_v2(
     engine: ModPoolEngine,
     planner: CraftingPlanner,
@@ -456,6 +513,7 @@ def _recommend_craft_next_v2(
     offline_prices: bool,
     protect_existing: bool,
     max_options: int,
+    exploit_mode: bool,
 ) -> CraftNextReport:
     """Hypergraph SSP v2 next-step advisor with `--flex`, `--jackpot`, and stop-loss EV."""
     from poe2brain.crafting.hypergraph import (
@@ -494,7 +552,7 @@ def _recommend_craft_next_v2(
     if crafted_note := _crafted_cap_warning(engine, state):
         warnings.append(crafted_note)
 
-    want_specs = [engine.resolve_target(slug, w, state.ilvl) for w in wants]
+    want_specs = [engine.resolve_item_target(state, w) for w in wants]
     flex_raw_groups: list[tuple[int, str, list[TargetSpec]]] = []
     for f_expr in flexes:
         req_cnt, alts = parse_flex_expression(f_expr)
@@ -703,6 +761,7 @@ def _recommend_craft_next_v2(
         can_restart=True,
         use_fallback_prices=True,
         init_state=start,
+        exploit_mode=exploit_mode,
         extra_protected_mods=extra_prot_mods,
         extra_protected_penalty_ex=extra_prot_penalty,
     )
@@ -840,7 +899,7 @@ def _recommend_craft_next_v2(
         protected_ids=protected_ids,
     )
 
-    options: list[CraftNextOption] = []
+    options = _seasonal_options(sol, opt_met.values_net)
     for act_spec in legal_specs:
         lv_obj = engine.resolve_lever(act_spec.lever_name)
         om_objs = [engine.resolve_lever(o) for o in act_spec.omens]
@@ -1058,6 +1117,7 @@ def recommend_craft_next(
     offline_prices: bool = False,
     protect_existing: bool = True,
     max_options: int = 8,
+    exploit_mode: bool = False,
 ) -> CraftNextReport:
     """Recommend optimal next crafting step via exact Bellman/Hypergraph Q*(s, a) and stop-loss."""
     if max_options < 1:
@@ -1083,6 +1143,7 @@ def recommend_craft_next(
             offline_prices=offline_prices,
             protect_existing=protect_existing,
             max_options=max_options,
+            exploit_mode=exploit_mode,
         )
 
     targets = [t.strip() for t in target_mods if t and t.strip()]
@@ -1100,7 +1161,7 @@ def recommend_craft_next(
     parsed_item, state = _parse_item_for_crafting(item_text, engine)
     eff_base_cost = float(base_cost_ex) if base_cost_ex is not None else 0.0
 
-    specs = [engine.resolve_target(state.base.poe2db_slug, t, state.ilvl) for t in targets]
+    specs = [engine.resolve_item_target(state, t) for t in targets]
     matched_specs = [sp for sp in specs if sp.is_satisfied_by(state)]
     missing_specs = [sp for sp in specs if not sp.is_satisfied_by(state)]
 
@@ -1182,6 +1243,7 @@ def recommend_craft_next(
             specs,
             price_book,
             starting_state=None,
+            exploit_mode=exploit_mode,
             base_cost_ex=eff_base_cost,
             can_restart=True,
             use_fallback_prices=True,
@@ -1242,6 +1304,7 @@ def recommend_craft_next(
         specs,
         price_book,
         starting_state=state,
+        exploit_mode=exploit_mode,
         base_cost_ex=eff_base_cost,
         can_restart=True,
         use_fallback_prices=True,
@@ -1281,7 +1344,7 @@ def recommend_craft_next(
         protected_ids=protected_ids,
     )
 
-    options: list[CraftNextOption] = []
+    options = _seasonal_options(sol, sol.values)
     for act_spec in legal_specs:
         lv_obj = engine.resolve_lever(act_spec.lever_name)
         om_objs = [engine.resolve_lever(o) for o in act_spec.omens]

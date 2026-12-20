@@ -356,9 +356,10 @@ def _evaluate_hc_rip_risks(
             )
         )
 
+    significant_es = sust_stats.energy_shield >= 400.0
     if (
         not has_ci
-        and sust_stats.energy_shield >= 400.0
+        and significant_es
         and (
             sust_stats.energy_shield > sust_stats.life_unreserved
             or sust_stats.life_unreserved < 2000.0
@@ -428,7 +429,7 @@ def _evaluate_hc_rip_risks(
         )
 
     if not has_ci and "Chaos" not in unknown_resists:
-        if sust_stats.energy_shield > 0 and (
+        if significant_es and (
             sust_stats.chaos_resist < 75.0 or sust_stats.chaos_max_hit < 12000.0
         ):
             c_sev: Literal["critical", "high"] = (
@@ -2057,6 +2058,7 @@ def audit_hc_readiness(
     lang: str | None = None,
     death_recap: str | None = None,
     client_log: str | None = None,
+    character_name: str | None = None,
 ) -> HcRipAuditReport:
     """Combine survival fixes with an optional log excerpt and the latest Death Recap."""
     report = service.audit_hc_rip_risks(
@@ -2069,7 +2071,7 @@ def audit_hc_readiness(
     if client_log is not None:
         from poe2brain.pob.client_log import parse_client_log
 
-        report.session_summary = parse_client_log(client_log)
+        report.session_summary = parse_client_log(client_log, character_name=character_name)
     if death_recap is None:
         return report
 

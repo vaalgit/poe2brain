@@ -12,7 +12,9 @@ rather than silently stale hard-coded behaviour.
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
@@ -34,10 +36,17 @@ class OperatorKind(StrEnum):
     PERFECT_ESSENCE_OR_ALLOY = "perfect_essence_or_alloy"
     FRACTURE = "fracture"
     FORGEMARK = "forgemark"
+    FRACTURE_TRANSFER = "fracture_transfer"
+    MARK_PREPARATION = "mark_preparation"
     UPGRADING_FORGEMARK = "upgrading_forgemark"
     BLOODMARK = "bloodmark"
     RESIST_FLUX = "resist_flux"
     DESECRATION_BONE = "desecration_bone"
+
+
+# Community observation BV16hCDzKET9 (1.0.0 HF9), independent of intended mark rules.
+FRACTURE_TRANSFER_AVAILABLE = True
+TRANSFER_WARNING = "未修复前可用 · BV16hCDzKET9 · 1.0.0 HF9 community report, hotfix risk"
 
 
 class OmenEffect(StrEnum):
@@ -149,6 +158,7 @@ LEVER_ALIASES: dict[str, str] = {
     "annulment": "orb_of_annulment",
     "alchemy": "orb_of_alchemy",
     "fracture": "fracturing_orb",
+    "破溃石": "fracturing_orb",
     "fracturing": "fracturing_orb",
     "whittling": "omen_of_whittling",
     "sinistral_crystallisation": "omen_of_sinistral_crystallisation",
@@ -242,18 +252,20 @@ def _currency_constraints(
     db_path: Path | None,
 ) -> tuple[dict[str, str], dict[str, tuple[ItemRarity, ...]]]:
     """Read linked keyword definitions and the rarity requirements of each mark type."""
-    from poe2brain.knowledge.db import GamedataDB
+    from poe2brain.config import get_gamedata_db_path
 
-    with GamedataDB(db_path, auto_sync=False) as db:
-        rows = db.query_all(
+    path = db_path or get_gamedata_db_path()
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
             "SELECT id, definition_clean FROM keywords "
             "WHERE id IN ('BasicJewel', 'Forgemark', 'UpgradingForgemark', 'Bloodmark')"
-        )
+        ).fetchall()
         # The Jewel description specifies only the mark type and base class.
-        marks = db.query_all(
+        marks = db.execute(
             "SELECT DISTINCT category, applies_to_rarities FROM crafting_levers "
             "WHERE category IN ('forgemark', 'bloodmark') AND applies_to_rarities LIKE '%->%'"
-        )
+        ).fetchall()
     keywords = {row["id"]: _normalize(row["definition_clean"]) for row in rows}
     rarities = {
         row["category"]: _rarities_from_applies_to(row["applies_to_rarities"]) for row in marks
@@ -429,7 +441,6 @@ def parse_currency_text(
             None,
             adds=1,
             removes=1,
-            unmodeled_outcomes=True,
             flux_from_types=src_types,
             flux_to_type=m["dst"],
         )

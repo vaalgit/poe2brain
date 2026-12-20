@@ -17,9 +17,9 @@ from unittest.mock import MagicMock
 import pytest
 from typer.testing import CliRunner
 
-from poe2brain import mcp_server
 from poe2brain.cli import app
 from poe2brain.config import REPO_ROOT, get_pob2_dir
+from poe2brain.mcp import common
 from poe2brain.mcp.common import get_mcp_server
 from poe2brain.models.builds import BuildStats, GemEdit
 from poe2brain.pob.ablate import ablate_build
@@ -218,8 +218,8 @@ def test_gem_edits_cli_preview_mcp_apply_and_history(
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("POE2BRAIN_NO_UPDATE_CHECK", "1")
     monkeypatch.setenv("POE2BRAIN_NO_AUTO_UPDATE", "1")
-    monkeypatch.setattr(mcp_server, "get_build_service", lambda: svc)
-    snapshot = mcp_server.save_pob_slot_snapshot(svc, slot)
+    monkeypatch.setattr(common, "get_build_service", lambda: svc)
+    snapshot = common.save_pob_slot_snapshot(svc, slot)
     xml = snapshot.read_text(encoding="utf-8")
     edits: list[GemEdit] = [
         {"skill_group": group, "gem": "Ice Shot", "op": "set", "level": 19, "quality": 0},
@@ -505,3 +505,109 @@ def test_live_compare_dewater_attribute_fast_parity_and_zero_drift(
     )
     live_r3_service.delete_slot("r3_d")
     live_r3_service.delete_slot("r3_e")
+
+
+def test_select_main_and_set3_preview_apply(live_r3_service, tmp_path, monkeypatch):
+    from poe2brain.pob.wegame import wegame_bundle_to_pob2_xml
+
+    svc = live_r3_service
+    slot = "switch"
+    xml, _ = wegame_bundle_to_pob2_xml(
+        {
+            "roleInfo": {"role": {"class_name": "万兵之主"}},
+            "skills": {
+                "skills": [
+                    {"baseType": "Spark", "inventoryId": "Skill"},
+                    {
+                        "baseType": "Cast on Critical",
+                        "inventoryId": "Skill",
+                        "socketedItems": [{"baseType": "Arc"}],
+                    },
+                ]
+            },
+        }
+    )
+    xml = xml.replace('mainActiveSkill="2"', 'mainActiveSkill="1"')
+    original = svc.load_build(xml, slot=slot, skill_group=1)
+    assert original.main_skill == "Spark"
+    assert svc.inspect_build(slot)["skills"]["socketGroups"][1]["mainActiveSkillIndex"] == 1
+    monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(common, "get_build_service", lambda: svc)
+    snapshot = common.save_pob_slot_snapshot(svc, slot)
+    before = snapshot.read_text()
+    edit = {
+        "skill_group": 2,
+        "gem": "Arc",
+        "op": "set",
+        "level": 19,
+        "set1": False,
+        "set2": False,
+        "set3": True,
+    }
+    args = [
+        "pob",
+        "what-if",
+        "--slot",
+        slot,
+        "--json",
+        "--main-skill-group",
+        "2",
+        "--main-active-skill",
+        "2",
+        "--gem-edit",
+        json.dumps(edit),
+    ]
+    cli = CliRunner().invoke(app, args)
+    assert cli.exit_code == 0, cli.output
+    preview = json.loads(cli.stdout)
+    assert preview["rolled_back"] and preview["after_stats"]["main_skill"] == "Arc"
+    assert preview["after_stats"]["weapon_set"] == 3
+    assert svc.get_stats(slot) == original and snapshot.read_text() == before
+    with pytest.raises(Pob2BridgeError, match="Unknown active"):
+        svc.what_if(slot=slot, main_active_skill=99, apply=True)
+    cli = CliRunner().invoke(app, [*args, "--apply"])
+    assert cli.exit_code == 0, cli.output
+    result = json.loads(cli.stdout)
+    assert result["applied"] and result["after_stats"] == preview["after_stats"]
+    group = svc.inspect_build(slot)["skills"]["socketGroups"][1]
+    assert group["isMainSkill"] and group["mainActiveSkillIndex"] == 2
+    assert group["gems"][1]["level"] == 19
+    assert [group[f"weaponSet{i}"] for i in (1, 2, 3)] == [False, False, True]
+    assert snapshot.read_text() == svc.export_build(slot, fmt="xml") != before
+    assert svc.undo(slot) == original
+    svc.delete_slot(slot)
+
+
+def test_borrowed_active_replays_with_links_for_attribution(private_pob_service):
+    from poe2brain.pob.wegame import wegame_bundle_to_pob2_xml
+
+    svc = private_pob_service
+
+    def load(slot, skill):
+        xml, _ = wegame_bundle_to_pob2_xml(
+            {
+                "roleInfo": {"role": {"class_name": "Sorceress"}},
+                "skills": {"skills": [{"inventoryId": "Skill", **skill}]},
+            }
+        )
+        return svc.load_build(xml.replace('mainActiveSkill="2"', 'mainActiveSkill="1"'), slot=slot)
+
+    recipient = load("recipient", {"baseType": "Spark"})
+    load("donor", {"baseType": "Cast on Critical", "socketedItems": [{"baseType": "Arc"}]})
+    donor_links = svc.inspect_build("donor")["skills"]["socketGroups"]
+    changes = {
+        "slot": "recipient",
+        "borrow_from_slot": "donor",
+        "borrow_main_skill": True,
+        "main_active_skill": 2,
+        "gem_edits": [{"skill_group": 1, "gem": "Arc", "op": "set", "level": 19}],
+        "level": 89,
+    }
+    preview = svc.what_if(**changes)
+    assert preview.after_stats.main_skill == "Arc"
+    assert sorted(p.kind for p in preview.piece_attributions) == ["config", "main_skill_group"]
+    assert svc.get_stats("recipient") == recipient
+    applied = svc.what_if(**changes, apply=True)
+    assert applied.applied and applied.after_stats == preview.after_stats
+    assert svc.inspect_build("donor")["skills"]["socketGroups"] == donor_links
+    assert svc.inspect_build("recipient")["skills"]["socketGroups"][0]["gems"][1]["level"] == 19

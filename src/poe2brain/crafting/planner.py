@@ -21,6 +21,7 @@ from poe2brain.crafting.mdp_solver import (
     PriceBook,
     _bone_family_for_base,
     _percentile,
+    transfer_preview,
 )
 from poe2brain.crafting.pool import (
     AffixSide,
@@ -28,6 +29,7 @@ from poe2brain.crafting.pool import (
     CraftingMod,
     CraftingState,
     ModPoolEngine,
+    OperatorKind,
     PoolEvalResult,
     TargetSpec,
     compute_confidence_tries,
@@ -61,6 +63,7 @@ class CraftingPlanner:
 
     def __init__(self, pool_engine: ModPoolEngine | None = None) -> None:
         self.engine = pool_engine or ModPoolEngine()
+        self._last_policy: tuple[tuple, MdpSolution] | None = None
 
     def _coerce_state(
         self,
@@ -71,7 +74,9 @@ class CraftingPlanner:
         if isinstance(starting_state, CraftingState):
             return starting_state.clone()
         if isinstance(starting_state, ParsedItem):
-            return self.engine.parse_state_from_item(starting_state)
+            from poe2brain.crafting.steps import rolled_state
+
+            return rolled_state(self.engine, starting_state)
         b_entry = base if isinstance(base, BaseItemEntry) else self.engine.resolve_base(base)
         return CraftingState(base=b_entry, ilvl=ilvl, rarity=ItemRarity.NORMAL)
 
@@ -164,6 +169,7 @@ class CraftingPlanner:
         use_fallback_prices: bool = True,
         protect_existing: bool = True,
         include_normal_anchor: bool = False,
+        exploit_mode: bool = False,
     ) -> MdpSolution:
         """Solve the exact Bellman MDP over `(base, ilvl, specs)` for `plan_craft` & `next_step`."""
         init_state = self._coerce_state(base, ilvl, starting_state)
@@ -212,6 +218,7 @@ class CraftingPlanner:
             init_state=init_state,
             extra_protected_mods=extra_prot_mods,
             extra_protected_penalty_ex=extra_prot_penalty,
+            exploit_mode=exploit_mode,
         )
         if init_state.extra_blocked_families:
             solver.fixed_extra_fams = solver.fixed_extra_fams | init_state.extra_blocked_families
@@ -279,8 +286,7 @@ class CraftingPlanner:
             if res.collateral_remove_probability > max_collateral_prob:
                 continue
 
-            step_cost = price_book.action_cost(
-                res.lever, res.omens)
+            step_cost = price_book.action_cost(res.lever, res.omens)
             if step_cost is None:
                 if lever is not None:
                     raise ValueError(
@@ -429,7 +435,13 @@ class CraftingPlanner:
                 for nid, _ in tr.outcomes
                 if nid != _TERM_ID and nid != best_nxt and sol.values[nid] >= cur_v - 1e-6
             }
-            if locked_now:
+            if act.transfer_branches:
+                p_progress = act.transfer_branches[0]["probability"]
+                on_miss = "follow_pending_mark_branch"
+            elif act.transfer_cleanup:
+                when_desc += " — orb on " + ("mark" if act.remaining_marks else "target")
+                on_miss = "continue_policy"
+            elif locked_now:
                 on_miss = "repeat_on_fractured_base"
             elif not sol.can_restart:
                 on_miss = "repair_or_whittle"
@@ -444,6 +456,8 @@ class CraftingPlanner:
                 CraftPolicyStep(
                     step_index=step_idx,
                     when_state=when_desc,
+                    transfer_branches=list(act.transfer_branches) or None,
+                    exploit_mode=act.kind == OperatorKind.FRACTURE_TRANSFER,
                     recommended_action=act.label,
                     lever_ids=list(act.lever_ids),
                     step_cost_exalted=round(act.cost_ex, 4),
@@ -512,6 +526,22 @@ class CraftingPlanner:
                     return True, spend
                 act = sol.action_for_state(abs_st)
                 if act is None:
+                    return False, spend
+                if act.kind in (OperatorKind.FORGEMARK, OperatorKind.FRACTURE_TRANSFER):
+                    # Compound moves have conditional costs. Follow their graph edges, including
+                    # the two different cleanup continuations, instead of rolling a bare orb.
+                    cur = sol.state_to_id.get(abs_st)
+                    if cur is None:
+                        cur = sol.state_to_id[(*abs_st[:8], False, *abs_st[9:])]
+                    for _ in range(max_steps):
+                        if cur == _TERM_ID or sol.policy[cur] < 0:
+                            return cur == _TERM_ID, spend
+                        tr = next(
+                            t for t in sol.transitions[cur] if t.action_idx == sol.policy[cur]
+                        )
+                        spend += tr.cost_ex
+                        ids, weights = zip(*tr.outcomes, strict=True)
+                        cur = rng.choices(ids, weights)[0]
                     return False, spend
                 spend += act.cost_ex
                 st = self.engine.sample_transition(
@@ -644,15 +674,13 @@ class CraftingPlanner:
         n_sims: int = 3000,
         seed: int = 42,
         use_fallback_prices: bool = True,
+        exploit_mode: bool = False,
     ) -> CraftPlanResult:
         if not target_mods:
             raise ValueError("plan_craft requires at least 1 target modifier.")
 
         init_state = self._coerce_state(base, ilvl, starting_state)
-        specs = [
-            self.engine.resolve_target(init_state.base.poe2db_slug, t, init_state.ilvl)
-            for t in target_mods
-        ]
+        specs = [self.engine.resolve_item_target(init_state, t) for t in target_mods]
 
         blocked_groups: list[str] = []
         blocked_weight = 0
@@ -683,9 +711,7 @@ class CraftingPlanner:
                 w_before = sum(w for _, w in self.engine.eligible_pool(probe_unblocked))
                 w_after = sum(w for _, w in self.engine.eligible_pool(probe_blocked))
                 blocked_weight = max(0, w_before - w_after)
-                init_state.extra_blocked_families = (
-                    init_state.extra_blocked_families | blocked_fams
-                )
+                init_state.extra_blocked_families = init_state.extra_blocked_families | blocked_fams
 
         req_p = sum(1 for s in specs if s.affix_side == AffixSide.PREFIX)
         req_s = sum(1 for s in specs if s.affix_side == AffixSide.SUFFIX)
@@ -732,19 +758,36 @@ class CraftingPlanner:
             max_collateral_prob=0.0 if starting_state is None else 1.0,
         )[:8]
 
-        sol = self.solve_mdp(
-            init_state.base,
-            init_state.ilvl,
+        # Keep one policy per planner. A different rollout seed, sample count or
+        # market comparison needs new estimates, but the Bellman graph is identical.
+        key = (
+            init_state,
+            starting_state is not None,
             specs,
-            price_book,
-            starting_state=(
-                init_state if (starting_state is not None or blocked_groups) else None
-            ),
-            base_cost_ex=base_cost_ex,
-            can_restart=(starting_state is None or init_state.rarity == ItemRarity.NORMAL),
-            use_fallback_prices=use_fallback_prices,
-            protect_existing=True,
+            price_book.prices_by_key,
+            base_cost_ex,
+            use_fallback_prices,
+            exploit_mode,
         )
+        previous = self._last_policy
+        if previous is not None and key == previous[0]:
+            sol = previous[1]
+        else:
+            sol = self.solve_mdp(
+                init_state.base,
+                init_state.ilvl,
+                specs,
+                price_book,
+                starting_state=(
+                    init_state if (starting_state is not None or blocked_groups) else None
+                ),
+                base_cost_ex=base_cost_ex,
+                can_restart=(starting_state is None or init_state.rarity == ItemRarity.NORMAL),
+                use_fallback_prices=use_fallback_prices,
+                protect_existing=True,
+                exploit_mode=exploit_mode,
+            )
+            self._last_policy = (key, sol)
 
         policy_steps = self._extract_policy_steps(sol, init_state.base.name, len(specs))
 
@@ -806,6 +849,9 @@ class CraftingPlanner:
             )
 
         return CraftPlanResult(
+            fracture_transfer=transfer_preview(
+                self.engine, init_state, specs, price_book, exploit_mode
+            ),
             base_type=init_state.base.name,
             item_level=init_state.ilvl,
             league=league,

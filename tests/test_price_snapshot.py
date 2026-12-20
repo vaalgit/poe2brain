@@ -95,6 +95,6 @@ def test_pricebook_leaves_unknown_items_unpriced(
     monkeypatch.delenv(PRICE_SNAPSHOT_ENV, raising=False)
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
     book = PriceBook.build({"Exalted Orb": 1.0})
-    vertebrae = PoolCatalog().resolve_lever("preserved_vertebrae")
+    vertebrae = PoolCatalog().resolve_lever("preserved_vertebrae", allow_legacy=True)
     assert book.price_of(vertebrae) is None
     assert book.snapshot is None and book.fallback_note() is None

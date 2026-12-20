@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import difflib
+import logging
 import os
 import statistics
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+from pydantic import TypeAdapter
 
 from poe2brain.config import (
     DEFAULT_LEAGUE,
@@ -27,6 +30,7 @@ from poe2brain.config import (
 )
 from poe2brain.http import Poe2HttpClient, get_cached_json
 from poe2brain.models.trade import CurrencyQuote, PriceDistribution
+from poe2brain.snapshot_cache import fresh, snapshot_path, write_atomic
 from poe2brain.trade.economy_bosses import (
     ENDGAME_BOSS_SPECS,
     calculate_boss_ev,
@@ -66,6 +70,7 @@ from poe2brain.trade.economy_sources import (
     build_ninja_url,
     build_scout_url,
     crafting_prices_ex,
+    daily_divine_change,
     export_snapshot_dict,
     fetch_live_source_payloads,
     fetch_remote_market_snapshot,
@@ -78,6 +83,7 @@ from poe2brain.trade.economy_sources import (
     parse_scout_uniques_by_category,
     query_wants_reliquary,
     sanitize_bulk_crafting_prices,
+    snapshot_guard,
 )
 from poe2brain.trade.price_snapshot import PriceSnapshot
 
@@ -111,11 +117,29 @@ __all__ = [
 ]
 
 
+def divine_drift(economy: EconomyService, league: str, snap: _LeagueSnapshot) -> float | None:
+    """Prefer the published reading. Only fetch history for a resolvable Divine pair."""
+    if snap.daily_divine_change_pct is not None:
+        return snap.daily_divine_change_pct
+    entry = snap.entries_by_id.get("divine")
+    if not entry or not entry.item_id:
+        return None
+    try:
+        rows = economy.get_price_history("divine", league, days=2)["history"]
+        return daily_divine_change(rows, snap.fetched_at)
+    except (httpx.HTTPError, OSError, KeyError, ValueError, RuntimeError):
+        return None
+
+
 class TradeMarketQuote(CurrencyQuote):
     distribution: PriceDistribution
     total_matches: int | None
     trade_url: str
     warnings: list[str]
+
+
+_LOG = logging.getLogger(__name__)
+_SNAPSHOT = TypeAdapter(_LeagueSnapshot)
 
 
 class EconomyService:
@@ -201,7 +225,7 @@ class EconomyService:
             cache_dir=self.cache_dir,
             client=self.http_client,
             force_refresh=force_refresh,
-            allow_stale_on_error=True,
+            allow_stale_on_error=not force_refresh,
             now_fn=self._now_fn,
         )
 
@@ -1061,9 +1085,7 @@ class EconomyService:
                 w = max(0.1, float(e.volume_divine or 0.1))
                 weighted_chg_num += float(e.change_7d_pct) * w
                 weighted_chg_den += w
-        avg_chg_7d = (
-            round(weighted_chg_num / weighted_chg_den, 2) if weighted_chg_den > 0 else None
-        )
+        avg_chg_7d = round(weighted_chg_num / weighted_chg_den, 2) if weighted_chg_den > 0 else None
 
         # Cap extreme non-exchange unique outliers (e.g. The Last Flame / 1-listing relics)
         # when computing median/p90 payout percentiles by sorting raw divine prices.
@@ -1172,6 +1194,16 @@ class EconomyService:
             load_snapshot_fn=load_snapshot_from_dict,
         )
 
+    def export_market_slice(
+        self, snap: _LeagueSnapshot, *, updated_at: str | None = None
+    ) -> dict[str, Any]:
+        """Include the same daily rate evidence in live filters and published snapshots."""
+        drift = divine_drift(self, snap.rates.league, snap)
+        return export_snapshot_dict(
+            replace(snap, daily_divine_change_pct=drift),
+            updated_at=updated_at or snap.updated_at,
+        )
+
     def get_snapshot_freshness(
         self,
         league: str = DEFAULT_LEAGUE,
@@ -1186,6 +1218,7 @@ class EconomyService:
             "fetched_at": datetime.fromtimestamp(snap.fetched_at, UTC).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             ),
+            "inflation_guard": snapshot_guard(snap, snap.daily_divine_change_pct).active,
             "data_age_seconds": max(0, round(age)) if age is not None else None,
             "ttl_seconds": int(self.ttl_seconds),
             "stale": age > self.ttl_seconds if age is not None else None,
@@ -1198,10 +1231,50 @@ class EconomyService:
         if (
             not force_refresh
             and cached is not None
-            and (now - cached.fetched_at) <= self.ttl_seconds
+            and fresh(cached.fetched_at, now, self.ttl_seconds)
         ):
             return cached
 
+        path = None
+        if self.ttl_seconds > 0 and (
+            self.cache_dir is not None
+            or (self._now_fn is time.time and self.http_client._sync_transport is None)
+        ):
+            path = snapshot_path(
+                self.cache_dir or get_http_cache_dir(),
+                league,
+                "market-v1",
+                POE2_PATCH,
+                get_game_realm(),
+                self.poe2scout_base_url,
+                self.poeninja_base_url,
+                self.ninja_exchange_types,
+                self.ninja_item_types,
+                self.remote_snapshot_manifest_url,
+                self._auto_market,
+            )
+            if not force_refresh:
+                try:
+                    cached = _SNAPSHOT.validate_json(path.read_bytes())
+                except (OSError, ValueError):
+                    pass
+                else:
+                    if cached.rates.league == league and fresh(
+                        cached.fetched_at, now, self.ttl_seconds
+                    ):
+                        self._snapshots[league] = cached
+                        return cached
+        snap = self._fetch_snapshot(league, force_refresh=force_refresh)
+        self._snapshots[league] = snap
+        if path is not None and not snap.partial:
+            try:
+                write_atomic(path, _SNAPSHOT.dump_json(snap))
+            except OSError as exc:
+                _LOG.warning("Could not cache market snapshot for %s: %s", league, exc)
+        return snap
+
+    def _fetch_snapshot(self, league: str, *, force_refresh: bool) -> _LeagueSnapshot:
+        now = self._now_fn()
         remote_snap = None
         if not force_refresh and self.remote_snapshot_manifest_url:
             remote_snap = self._try_load_remote_snapshot(league)
@@ -1213,7 +1286,6 @@ class EconomyService:
                     <= self.ttl_seconds
                 )
             ):
-                self._snapshots[league] = remote_snap
                 return remote_snap
 
         try:
@@ -1234,8 +1306,7 @@ class EconomyService:
         except (httpx.HTTPError, OSError):
             if remote_snap is None:
                 raise
-            self._snapshots[league] = remote_snap
-            return remote_snap
+            return replace(remote_snap, partial=True)
         snap = _build_league_snapshot(
             league=league,
             fetched_at=self._now_fn(),
@@ -1244,5 +1315,12 @@ class EconomyService:
             ninja_payloads=ninja_payloads,
             ninja_item_payloads=ninja_item_payloads,
         )
-        self._snapshots[league] = snap
+        # A partial refresh is still useful to this caller. Keep it out of
+        # the shared cache so it cannot displace a complete market snapshot.
+        snap.partial = (
+            not scout_refs
+            or not scout_items
+            or not set(self.ninja_exchange_types).issubset(ninja_payloads)
+            or not set(self.ninja_item_types).issubset(ninja_item_payloads)
+        )
         return snap

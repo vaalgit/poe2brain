@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -13,6 +14,165 @@ import pytest
 
 from poe2brain.pob import BuildService, Pob2Bridge
 from poe2brain.pob.bridge import BRIDGE_LUA_PATH
+
+
+def _amazon_save(weapon_set: int) -> str:
+    fixture = Path(__file__).parents[1] / "benchmarks/fixtures/amazon_ice_shot.xml"
+    xml = re.sub(r"Unique ID: .*\n", "", fixture.read_text(encoding="utf-8"))
+    root = ET.fromstring(xml)
+    items = root.find("Items")
+    item_set = items.find("ItemSet")
+    slots = {s.get("name"): s for s in item_set.findall("Slot")}
+    bow = ET.SubElement(items, "Item", id="21")
+    bow.text = "Rarity: RARE\nDoom Flight\nHeavy Bow\nImplicits: 0\n+19 to Dexterity"
+    slots["Weapon 1 Swap"].set("itemId", "21")
+    if weapon_set == 2:
+        slots["Ring 1"].set("itemId", "20")
+        slots["Ring 2"].set("itemId", "7")
+    for node in (items, item_set):
+        del node.attrib["useSecondWeaponSet"]
+        node.set("weaponSet", str(weapon_set))
+    # The planner carries skill bindings, but has no active item-tab selection.
+    ice_shot = root.find("Skills/SkillSet/Skill/Gem[@nameSpec='Ice Shot']/..")
+    ice_shot.set("set1", "true" if weapon_set == 1 else "false")
+    ice_shot.set("set2", "true" if weapon_set == 2 else "false")
+
+    # Supply only the rune name. PoB2 must compute the modifier on these boots.
+    boots = items.find("Item[@id='17']")
+    rune = "Greater Desert Rune" if weapon_set == 1 else "Greater Glacial Rune"
+    boots.text = re.sub(r"\{enchant\}\{rune\}.*\n", "", boots.text)
+    boots.text = boots.text.replace("Implicits: 2", "Implicits: 0").replace(
+        "Farrul's Rune of the Chase", rune
+    )
+    return ET.tostring(root, encoding="unicode")
+
+
+def _assert_amazon_slots(service: BuildService, weapon_set: int, *, planner: bool = False) -> None:
+    build = service.inspect_build()
+    stats = build["stats"]
+    assert stats.main_skill == "Ice Shot" and stats.weapon_set == weapon_set
+    assert not stats.unresolved_equipment_slots
+    first = weapon_set == 1
+    grip = "Grip of Kulemak, Abyssal Signet"
+    horror = "Horror Finger, Sapphire Ring"
+    names = {
+        "Ring 1": grip if first else horror,
+        "Ring 2": horror if first else grip,
+        "Weapon 1": "Lioneye's Glare, Heavy Bow",
+        "Weapon 1 Swap": "Doom Flight, Heavy Bow",
+        "Weapon 2": "Cadiro's Gambit, Primed Quiver",
+        "Boots": "Storm Span, Drakeskin Boots",
+        "Helmet": "Entropy Star, Freebooter Cap",
+        "Body Armour": "Reverie, Shaman Mantle",
+        "Gloves": "Sol Claw, Vaal Wraps",
+        "Amulet": "Beast Clasp, Absent Amulet",
+        "Belt": "Mageblood, Utility Belt",
+        "Charm 1": "Rite of Passage, Golden Charm",
+        "Charm 2": "Nascent Hope, Thawing Charm",
+        "Charm 3": "The Fall of the Axe, Silver Charm",
+        "Flask 1": "Vitiating Ultimate Life Flask of the Bountiful",
+        "Flask 2": "Lavianga's Spirits, Gargantuan Mana Flask",
+    }
+    items = {item["slot"]: item for item in build["items"]}
+    if not planner:
+        assert stats.item_tab_weapon_set == weapon_set
+        rune = "Greater Desert Rune" if first else "Greater Glacial Rune"
+        assert items["Boots"]["runes"] == [rune]
+        names.update(
+            {
+                "Jewel 32763": "Foe Splinter, Emerald",
+                "Jewel 46882": "From Nothing, Diamond",
+                "Jewel 54127": "Undying Hate, Timeless Jewel",
+                "Jewel 60735": "Heart of the Well, Diamond",
+                "Jewel 61834": "Entropy Curio, Emerald",
+            }
+        )
+    assert items.keys() == names.keys()
+    for slot, name in names.items():
+        assert items[slot]["name"] == name, slot
+
+    # Unequip each item independently, keeping the calculated set fixed even without its bow.
+    scenarios = [{"id": s, "unequipSlots": [s]} for s in names if s != "Jewel 54127"]
+    batch = service.bridge.call("ablate_slots_batch", {"slot": "main", "scenarios": scenarios})
+    base = batch["baseStats"]
+    without = {row["id"]: row["stats"] for row in batch["results"]}
+
+    def contribution(slot: str, stat: str) -> float:
+        delta = base[stat] - without[slot][stat]
+        if stat.endswith("Resist"):
+            delta += base[stat + "OverCap"] - without[slot][stat + "OverCap"]
+        return delta
+
+    assert contribution("Weapon 1", "Dex") == (28 if first else 0)
+    assert contribution("Weapon 1 Swap", "Dex") == (0 if first else 19)
+    quiver_speed = contribution("Weapon 2", "Speed")
+    assert quiver_speed > 0 if first else quiver_speed == 0
+    for slot in ("Ring 1", "Ring 2"):
+        assert contribution(slot, "Str") == (39 if names[slot] == horror else 0), slot
+        if names[slot] == grip:
+            # Grip gives 4% increased Intelligence, with a different base in the planner.
+            assert base["Int"] == round(without[slot]["Int"] * 1.04), slot
+    # Storm Span has +32 fire, no cold. The named rune adds 18 on just one axis.
+    assert contribution("Boots", "FireResist") == (50 if first else 32)
+    assert contribution("Boots", "ColdResist") == (0 if first else 18)
+    assert contribution("Helmet", "ColdResist") == 24
+    assert contribution("Body Armour", "ChaosResist") == 21
+    assert contribution("Gloves", "FireResist") == 37
+    assert contribution("Amulet", "Spirit") == 39
+    assert contribution("Belt", "FireResist") == 58
+    for slot in ("Charm 1", "Charm 2", "Charm 3", "Flask 1", "Flask 2"):
+        assert contribution(slot, "TotalDPS") == 0, slot
+    if not planner:
+        for slot in ("Jewel 32763", "Jewel 60735", "Jewel 61834"):
+            assert contribution(slot, "TotalDPS") > 0, slot
+        assert contribution("Jewel 46882", "TotalDPS") == 0
+
+
+@pytest.mark.parametrize("weapon_set", [1, 2])
+def test_saved_amazon_slot_effects_after_reopen(
+    private_pob_service: BuildService, weapon_set: int
+) -> None:
+    original = private_pob_service.load_build(_amazon_save(weapon_set))
+    _assert_amazon_slots(private_pob_service, weapon_set)
+    for fmt in ("xml", "ggg_json"):
+        saved = private_pob_service.export_build(fmt=fmt)
+        bridge = Pob2Bridge(use_daemon=False, auto_bootstrap=False)
+        with BuildService(bridge=bridge, owns_bridge=True) as reopened:
+            # .build carries generated item text, omitting rune names, tree jewels and level.
+            loaded = reopened.load_build(saved, level=97)
+            _assert_amazon_slots(reopened, weapon_set, planner=fmt == "ggg_json")
+            if fmt == "xml":
+                assert loaded == original
+                # Timeless jewels require a full recalculation outside the batch above.
+                without = reopened.unequip_item("Jewel 54127")
+                assert without.effective_dps == loaded.effective_dps
+
+
+def test_native_paste_keeps_hyphenated_gems_and_living_bomb(tmp_path: Path) -> None:
+    shutil.copytree(BRIDGE_LUA_PATH.parent / "modules", tmp_path / "modules")
+    probe = tmp_path / "paste.lua"
+    method = r"""
+ctx.methods.paste_test = function()
+    local tab = ctx.build.skillsTab
+    tab:PasteSocketGroup("Living Bomb 16/0 1\nIce-Tipped Arrows 15/12 1")
+    local names = {}
+    for _, gem in ipairs(tab.displayGroup.gemList) do
+        names[#names + 1] = gem.nameSpec
+    end
+    return { names = names, fromItem = data.skills.LivingBombPlayer.fromItem or false }
+end
+"""
+    probe.write_text(
+        BRIDGE_LUA_PATH.read_text(encoding="utf-8").replace(
+            "ctx.runRpcLoop()", method + "ctx.runRpcLoop()"
+        ),
+        encoding="utf-8",
+    )
+    with Pob2Bridge(use_daemon=False, bridge_lua_path=probe) as bridge:
+        assert bridge.call("paste_test", {}) == {
+            "names": ["Living Bomb", "Ice-Tipped Arrows"],
+            "fromItem": False,
+        }
 
 
 def test_named_slots_keep_independent_attribute_choices_after_reload(tmp_path: Path) -> None:

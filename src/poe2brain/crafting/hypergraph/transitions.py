@@ -14,6 +14,7 @@ from poe2brain.crafting.hypergraph.models import (
     _HyperTransition,
 )
 from poe2brain.crafting.mdp_solver import (
+    ForgeLocks,
     MdpAction,
     Whittle,
     _pooled_whittle,
@@ -36,7 +37,10 @@ class _TransitionsMixin:
 
     def _compile_actions(self) -> list[MdpAction]:
         return compile_solver_actions(
-            self, self.atom_specs, required_hits=self._total_required_hits()
+            self,
+            self.atom_specs,
+            required_hits=self._total_required_hits(),
+            has_jackpots=bool(self.jackpots),
         )
 
     def _get_base_pool_table(
@@ -768,7 +772,9 @@ class _TransitionsMixin:
         hit_p, hit_s, blk_p, blk_s = self._mask_side_counts(hit_mask, blocked_mask)
         frac_junk_p = self.fixed_frac_junk_p if has_frac and not locked_mask else 0
         frac_junk_s = self.fixed_frac_junk_s if has_frac and not locked_mask else 0
-        if has_frac and locked_mask == 0 and frac_junk_p + frac_junk_s == 0:
+        if isinstance(has_frac, ForgeLocks):
+            frac_junk_p, frac_junk_s = has_frac.prefixes, has_frac.suffixes
+        elif has_frac and locked_mask == 0 and frac_junk_p + frac_junk_s == 0:
             if p_cnt - hit_p > 0:
                 frac_junk_p = 1
             elif s_cnt - hit_s > 0:
@@ -1131,6 +1137,17 @@ class _TransitionsMixin:
                 if crafted >= limit:
                     # "This item already has a crafted modifier": the game refuses it.
                     return None
+
+        if kind in (OperatorKind.FORGEMARK, OperatorKind.FRACTURE_TRANSFER):
+            outcomes = self._forge_outcomes(
+                state,
+                act,
+                has_frac,
+                is_last=self._goal_progress_score(hit_mask) == self._total_required_hits() - 1,
+                # A Forgemark reforge never adds a Crafted modifier; the count carries over.
+                pack=lambda h, b, p, s, f, locks: (2, h, b, p, s, 0, -1, f, locks, False, crafted),
+            )
+            return (outcomes, 0.0, 0.0) if outcomes else None
 
         if kind == OperatorKind.TRANSMUTE:
             if rarity_int != 0:

@@ -13,9 +13,11 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field
 
 from poe2brain.knowledge.tree import PassiveTree, load_passive_tree
-from poe2brain.models.builds import BuildStats
+from poe2brain.models.builds import BuildStats, UnmodeledMechanicWarning
 from poe2brain.models.common import Poe2Model
+from poe2brain.pob.audit_session import session_findings
 from poe2brain.pob.bridge import Pob2BridgeError
+from poe2brain.pob.slots import WEAPON_SLOTS, weapon_set_for_slot
 from poe2brain.pob.stats import _to_build_stats
 
 if TYPE_CHECKING:
@@ -43,10 +45,7 @@ _ITEM_FOOTER_FLAGS: frozenset[str] = frozenset(
 )
 
 _CORE_GEAR_SLOT_ORDER: dict[str, int] = {
-    "Weapon 1": 0,
-    "Weapon 1 Swap": 0,
-    "Weapon 2": 1,
-    "Weapon 2 Swap": 1,
+    **{slot: i for pair in WEAPON_SLOTS.values() for i, slot in enumerate(pair)},
     "Body Armour": 2,
     "Helmet": 3,
     "Gloves": 4,
@@ -169,6 +168,7 @@ class AblationItem(Poe2Model):
     spirit_delta: float | None = None
     orphaned_nodes: int = 0
     path_contribution: bool = False
+    blindspot_note: str | None = None
     notes: list[str] = Field(default_factory=list)
 
 
@@ -208,6 +208,7 @@ class BuildAblationReport(Poe2Model):
     evaluated_candidates: int = 0
     skipped_candidates: list[str] = Field(default_factory=list)
     summary_notes: list[str] = Field(default_factory=list)
+    pob_blindspots: list[UnmodeledMechanicWarning] = Field(default_factory=list)
 
 
 def _pct_delta(before: float, after: float) -> float:
@@ -629,9 +630,7 @@ def _ablate_items(
         eq_slot = str(it.get("slot") or "").strip()
         if not eq_slot:
             continue
-        if active_ws == 1 and eq_slot in ("Weapon 1 Swap", "Weapon 2 Swap"):
-            continue
-        if active_ws == 2 and eq_slot in ("Weapon 1", "Weapon 2"):
+        if weapon_set_for_slot(eq_slot) not in (None, active_ws):
             continue
         if eq_slot.startswith(("Flask", "Charm")):
             if not it.get("active"):
@@ -668,9 +667,7 @@ def _ablate_items(
         ehp_pct = _pct_delta(base_ehp, after.total_ehp)
         total_sp_delta = float(after.spirit_total - base_stats.spirit_total)
         unres_sp_delta = float(after.spirit_unreserved - base_stats.spirit_unreserved)
-        spirit_delta = round(
-            total_sp_delta if abs(total_sp_delta) > 1e-9 else unres_sp_delta, 2
-        )
+        spirit_delta = round(total_sp_delta if abs(total_sp_delta) > 1e-9 else unres_sp_delta, 2)
 
         item_notes: list[str] = []
         if abs(total_sp_delta) > 1e-9:
@@ -745,9 +742,7 @@ def _ablate_nodes(
     max_candidates: int,
 ) -> tuple[list[AblationItem], int, list[str], list[str]]:
     tree_block = inspected.get("tree") or {}
-    alloc_set = {
-        int(nid) for nid in (tree_block.get("allocatedNodeIds") or ()) if int(nid) < 65536
-    }
+    alloc_set = {int(nid) for nid in (tree_block.get("allocatedNodeIds") or ()) if int(nid) < 65536}
     alloc_set.update(tree_block.get("alternateClassStartNodeIds", ()))
 
     tree_graph: PassiveTree | None = None
@@ -838,50 +833,46 @@ def _ablate_nodes(
     items: list[AblationItem] = []
     skipped: list[str] = []
 
-    for nid in selected_ids:
+    removals = {nid: [nid, *sorted(orphans_by_id.get(nid, ()))] for nid in selected_ids}
+    scenarios = [
+        {"id": f"node:{nid}", "removeNodeIds": ids, "includeDependents": not use_tree_graph}
+        for nid, ids in removals.items()
+    ]
+    batch = _try_ablate_slots_batch(service, slot, scenarios) or {}
+    for nid, remove_ids in removals.items():
         prio, name, ntype = raw_candidates[nid]
         target_id = f"node:{nid}"
-        try:
-            if use_tree_graph:
-                orphaned_set = orphans_by_id.get(nid, set())
-                remove_ids = [nid, *sorted(orphaned_set)]
+        after, fallback, error = batch.get(target_id, (None, True, None))
+        orphaned_count = len(remove_ids) - 1
+        dps_before, ehp_before = base_stats.effective_dps, base_stats.total_ehp
+        if fallback:
+            try:
                 diff = service.diff_passive_nodes(
-                    remove_node_ids=remove_ids,
-                    slot=slot,
-                    include_dependents=False,
+                    remove_node_ids=remove_ids, slot=slot, include_dependents=not use_tree_graph
                 )
-                orphaned_count = len(orphaned_set)
-            else:
-                diff = service.diff_passive_nodes(
-                    remove_node_ids=[nid],
-                    slot=slot,
-                    include_dependents=True,
-                )
-                removed_nodes = diff.get("removedNodes") or ()
-                orphaned_count = max(0, len(removed_nodes) - 1)
-        except Exception as exc:
-            skipped.append(f"{target_id}:{name} ({exc})")
+            except Exception as exc:
+                skipped.append(f"{target_id}:{name} ({exc})")
+                continue
+            if not use_tree_graph:
+                orphaned_count = max(0, len(diff.get("removedNodes") or ()) - 1)
+            before_map, after_map = diff["before"], diff["after"]
+            dps_keys = ("EffectiveDPS", "FullDPS", "CombinedDPS", "TotalDPS")
+            dps_before = _extract_stat_float(before_map, *dps_keys) or dps_before
+            dps_after = _extract_stat_float(after_map, *dps_keys)
+            ehp_before = _extract_stat_float(before_map, "TotalEHP") or ehp_before
+            ehp_after = _extract_stat_float(after_map, "TotalEHP")
+            sp_diff = _extract_stat_float(after_map, "Spirit", "SpiritUnreserved") - (
+                _extract_stat_float(before_map, "Spirit", "SpiritUnreserved")
+            )
+        elif after is not None:
+            dps_after, ehp_after = after.effective_dps, after.total_ehp
+            sp_diff = after.spirit_total - base_stats.spirit_total
+        else:
+            skipped.append(f"{target_id}:{name} ({error})")
             continue
-
-        before_map = diff.get("before") or {}
-        after_map = diff.get("after") or {}
-        dps_before = _extract_stat_float(
-            before_map, "EffectiveDPS", "FullDPS", "CombinedDPS", "TotalDPS"
-        )
-        if dps_before <= 0.0 and base_stats.effective_dps > 0.0:
-            dps_before = base_stats.effective_dps
-        dps_after = _extract_stat_float(
-            after_map, "EffectiveDPS", "FullDPS", "CombinedDPS", "TotalDPS"
-        )
-        ehp_before = _extract_stat_float(before_map, "TotalEHP") or base_stats.total_ehp
-        ehp_after = _extract_stat_float(after_map, "TotalEHP")
 
         dps_pct = _pct_delta(dps_before, dps_after)
         ehp_pct = _pct_delta(ehp_before, ehp_after)
-
-        sp_before = _extract_stat_float(before_map, "Spirit", "SpiritUnreserved")
-        sp_after = _extract_stat_float(after_map, "Spirit", "SpiritUnreserved")
-        sp_diff = sp_after - sp_before
         spirit_delta = round(sp_diff, 2) if abs(sp_diff) > 1e-9 else None
 
         is_path = orphaned_count > 0
@@ -993,9 +984,7 @@ def _ablate_configs(
 
         item_notes = [f"Original config value: {val!r}."]
         if dps_pct <= -10.0 or ehp_pct <= -10.0:
-            item_notes.append(
-                "High config leverage — verify sustainable uptime in real fights."
-            )
+            item_notes.append("High config leverage — verify sustainable uptime in real fights.")
 
         items.append(
             AblationItem(
@@ -1396,9 +1385,7 @@ def _evaluate_pairwise_ablations(
     if len(top_entries) < 2:
         return [], []
 
-    pair_indices = [
-        (i, j) for i in range(len(top_entries)) for j in range(i + 1, len(top_entries))
-    ]
+    pair_indices = [(i, j) for i in range(len(top_entries)) for j in range(i + 1, len(top_entries))]
     base_dps = base_stats.effective_dps
     base_ehp = base_stats.total_ehp
     out: list[PairwiseAblationItem] = []
@@ -1445,9 +1432,7 @@ def _evaluate_pairwise_ablations(
         if valid_pairs:
             used_batch = False
             try:
-                diffs = service.diff_items_batch(
-                    batch_items, target_slot=canonical_slot, slot=slot
-                )
+                diffs = service.diff_items_batch(batch_items, target_slot=canonical_slot, slot=slot)
                 if len(diffs) == len(valid_pairs):
                     for (e1, e2, _txt), diff_obj in zip(valid_pairs, diffs, strict=True):
                         out.append(
@@ -1626,9 +1611,7 @@ def _evaluate_pairwise_ablations(
                     if cfg_key == "customMods":
                         disable_configs.append({"key": "customMods", "isCustomMods": True})
                     elif isinstance(cfg_input.get(cfg_key), bool):
-                        disable_configs.append(
-                            {"key": cfg_key, "value": False, "resetKey": False}
-                        )
+                        disable_configs.append({"key": cfg_key, "value": False, "resetKey": False})
                     else:
                         disable_configs.append({"key": cfg_key, "value": 0, "resetKey": True})
                 elif entry.kind == "node":
@@ -1812,15 +1795,15 @@ def ablate_build(
         )
     if kind == "affix" and not (equip_slot and equip_slot.strip()):
         raise ValueError(
-            "Pass --equip-slot <Slot> (e.g. 'Weapon 1', 'Body Armour', 'Ring 1') "
-            "when kind='affix'."
+            "Pass --equip-slot <Slot> (e.g. 'Weapon 1', 'Body Armour', 'Ring 1') when kind='affix'."
         )
     eff_top_k = max(1, int(top_k))
     eff_max = max(1, int(max_candidates_per_kind))
     eff_pairs = max(0, int(pairs))
 
-    inspected = service.inspect_build(slot, include_item_raw=(kind == "affix"))
+    inspected = service.inspect_build(slot, include_item_raw=True)
     base_stats: BuildStats = inspected["stats"]
+    session = session_findings(inspected, level=base_stats.level, include_combo=True)
     baseline_dps = round(base_stats.effective_dps, 2)
     baseline_ehp = round(base_stats.total_ehp, 2)
 
@@ -1872,6 +1855,12 @@ def ablate_build(
             total_candidates += k_total
             skipped_candidates.extend(k_skipped)
             summary_notes.extend(k_notes)
+
+    for entry in all_items:
+        if entry.kind == "node" and entry.dps_delta_pct == 0:
+            entry.blindspot_note = session.node_notes.get(
+                int(entry.target_id.removeprefix("node:"))
+            )
 
     all_items.sort(
         key=lambda e: (
@@ -1934,6 +1923,7 @@ def ablate_build(
         evaluated_candidates=evaluated_candidates,
         skipped_candidates=skipped_candidates,
         summary_notes=summary_notes,
+        pob_blindspots=session.warnings,
     )
 
 

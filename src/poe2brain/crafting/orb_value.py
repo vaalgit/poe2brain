@@ -65,6 +65,12 @@ def _branches(
                         yield (), (first, second), p * q
                     continue
             yield (), (first,), p
+    elif spec.kind == OperatorKind.RESIST_FLUX:
+        choices, reason = engine.kernel.flux_choices(state, spec.rule)
+        if not choices or None in choices.values():
+            raise ValueError(reason or "No equivalent resistance tier in the synced pool")
+        for idx, dest in choices.items():
+            yield (idx,), (dest,), 1 / len(choices)
     elif spec.kind == OperatorKind.REGULAR_ESSENCE:
         entry = engine._lookup_forced_mod_entry(state.base, spec.lever)
         if entry and engine.kernel.can_apply_forced_mod(state, entry, ItemRarity.RARE):

@@ -203,6 +203,10 @@ def pob_audit_cmd(
         sus_s = data["sustainable_pinnacle_stats"]
         eff_lang = lang if lang is not None else get_preferred_language()
         console.print(_display_pob_selection(sus_s, eff_lang), markup=False)
+        for row in data.get("affinities", ()):
+            console.print(
+                f"{row['name']} — {row['tag']} {row['count']}/{row['required_count']}", markup=False
+            )
         if is_zh_language(eff_lang):
             typer.echo(format_audit_zh(data, locale=_normalize_locale(eff_lang)))
             return
@@ -233,6 +237,70 @@ def pob_audit_cmd(
             console.print(f"  [magenta]Bottleneck:[/magenta] {bn}")
 
     _run_cli(json_output, _compute, _render, lang=lang, full_output=full)
+
+
+@pob_app.command("eval-xml")
+def pob_eval_xml_cmd(
+    source: Annotated[
+        str | None,
+        typer.Argument(help="PoB2 .xml file path or raw PoB2 share code (auto-detected)."),
+    ] = None,
+    code: Annotated[
+        str | None, typer.Option("--code", help="Raw PoB2 share code or XML text.")
+    ] = None,
+    audit: Annotated[
+        bool,
+        typer.Option("--audit", help="Include dewatering audit synergy and blindspot findings."),
+    ] = False,
+    json_output: JsonOpt = False,
+    lang: BuildLangOpt = None,
+) -> None:
+    """One-shot evaluation in an ephemeral PoB2 slot; saved slots stay untouched."""
+
+    def _compute() -> dict[str, Any]:
+        from poe2brain.pob.eval_xml import evaluate_build_xml, resolve_eval_source
+
+        text, kind, path = resolve_eval_source(source, code)
+        out = evaluate_build_xml(get_build_service(), text, audit=audit, lang=lang)
+        return {"source_kind": kind, "source_path": path, **out}
+
+    def _render(data: dict[str, Any]) -> None:
+        dps, ehp, res, attrs = data["dps"], data["ehp"], data["resistances"], data["attributes"]
+        cls = " / ".join(filter(None, (data["class_name"], data["ascendancy_name"])))
+        console.print(
+            f"[bold cyan]PoB2 eval-xml[/bold cyan] ({data['source_kind']}) — "
+            f"Lv{data['level']} {cls} | {data['main_skill'] or '-'}"
+        )
+        console.print(
+            f"  Effective DPS {dps['effective_dps']:,.1f} | TotalEHP {ehp['total_ehp']:,.1f} | "
+            f"Life {ehp['life']:,.0f} | ES {ehp['energy_shield']:,.0f}",
+            markup=False,
+        )
+        console.print(
+            f"  Res F/C/L/Ch {res['fire']:.0f}/{res['cold']:.0f}/{res['lightning']:.0f}/"
+            f"{res['chaos']:.0f} | Str/Dex/Int {attrs['str']}/{attrs['dex']}/{attrs['int']}",
+            markup=False,
+        )
+        spirit = data["spirit"]
+        console.print(
+            "  Spirit "
+            + (f"{spirit['unreserved']}/{spirit['total']}" if spirit else "not calculated"),
+            markup=False,
+        )
+        aud = data.get("audit")
+        for finding in data.get("pob_blindspots", ()):
+            console.print(f"  {finding['skill_or_item']}: {finding['reason']}", markup=False)
+        if aud:
+            console.print(
+                f"  Sustainable DPS {aud['sustainable_effective_dps']:,.1f} "
+                f"(inflation {aud['dps_inflation_pct']:+.1f}%)"
+                + (" | sheet DPS unreliable" if aud["sheet_dps_unreliable"] else ""),
+                markup=False,
+            )
+            for w in aud["warnings"]:
+                console.print(f"  [yellow]Warning:[/yellow] {w}")
+
+    _run_cli(json_output, _compute, _render, lang=lang)
 
 
 @pob_app.command("compare")
@@ -308,7 +376,8 @@ def pob_compare_cmd(
             for line in checklist["ambiguous_lines"]:
                 console.print(f"Review line {line['line']}  {line['text']}", markup=False)
             return
-        respec = data["respec_estimate"]
+        safety = data["swap_safety"]
+        respec = safety["refund_now"]
         console.print(
             f"[bold cyan]PoB2 Slot Comparison[/bold cyan]  {data['slot_a']} -> {data['slot_b']} "
             f"(Lv Δ={data['level_delta']:+d} | dewatered={data['dewatered']})"
@@ -331,11 +400,16 @@ def pob_compare_cmd(
             console.print("  Gear  " + ", ".join(changed_gear), markup=False)
         if data.get("added_uniques"):
             console.print(f"  Added Uniques : {', '.join(data['added_uniques'])}")
-        console.print(
-            f"  Gold Respec   : [yellow]{respec['total_gold_cost']:,} Gold[/yellow] "
-            f"({respec['refunded_passive_points']} passives, "
-            f"{respec['refunded_ascendancy_points']} Ascendancy)"
-        )
+        if respec:
+            console.print(
+                f"  Refund now at Lv{respec['character_level']}  "
+                f"[yellow]{respec['total_gold_cost']:,} Gold[/yellow] "
+                f"({respec['refunded_passive_points']} passives, "
+                f"{respec['refunded_ascendancy_points']} Ascendancy)"
+            )
+        console.print("  Target Spirit balance", safety["spirit_balance"])
+        for action in safety["actions"]:
+            console.print(f"  • {action}")
         attr = data.get("attribution")
         if isinstance(attr, dict) and attr.get("domains"):
             bn_label = attr.get("top_bottleneck_label") or "-"
@@ -492,6 +566,10 @@ def pob_hc_audit_cmd(
     death_recap: Annotated[
         str | None, typer.Option("--death-recap", help="Pasted Death Recap for the latest death.")
     ] = None,
+    character: Annotated[
+        str | None,
+        typer.Option("--character", help="Count '<name> has been slain.' lines as your deaths."),
+    ] = None,
     json_output: JsonOpt = False,
     lang: BuildLangOpt = None,
 ) -> None:
@@ -504,6 +582,7 @@ def pob_hc_audit_cmd(
             if client_log
             else None,
             death_recap=death_recap,
+            character_name=character,
             slot=slot,
             top_nodes=top_nodes,
             apply_dewater=apply_dewater,
@@ -1122,6 +1201,11 @@ def pob_optimize_cmd(
 
 @pob_app.command("supports")
 def pob_supports_cmd(
+    ctx: typer.Context,
+    swaps: Annotated[
+        list[str] | None,
+        typer.Option("--swap", help="Clear vs Pinnacle main links. Repeat Old=New up to twice."),
+    ] = None,
     optimize: Annotated[bool, typer.Option("--optimize", help="Search main skill links.")] = False,
     sockets: Annotated[int, typer.Option(help="Available support sockets for --optimize.")] = 5,
     max_evals: int = 48,
@@ -1166,6 +1250,23 @@ def pob_supports_cmd(
     check_support: Annotated[
         str | None, typer.Option("--check-support", help="Check a support gem by name or ID.")
     ] = None,
+    check_only: Annotated[
+        bool, typer.Option("--check-only", help="Diagnose --check-support without ranking gems.")
+    ] = False,
+    by_support: Annotated[
+        str | None,
+        typer.Option(
+            "--by",
+            help="Offline reverse lookup: list live PoE2 skills compatible with this support gem.",
+        ),
+    ] = None,
+    include_unobtainable: Annotated[
+        bool,
+        typer.Option(
+            "--include-unobtainable",
+            help="Include 1.0-removed / unobtainable historical gems (used with --by).",
+        ),
+    ] = False,
     exclude_lineage_conflicts: Annotated[
         bool,
         typer.Option(
@@ -1180,8 +1281,50 @@ def pob_supports_cmd(
     lang: BuildLangOpt = None,
 ) -> None:
     """Rank compatible PoE2 Support Gems (Tier I-III + Lineage) with Mana/Spirit checks."""
+    if by_support is not None:
+        if not by_support.strip():
+            raise typer.BadParameter("--by requires a non-empty support gem name.")
+
+        live_only_flags = (
+            ("swaps", "--swap"),
+            ("optimize", "--optimize"),
+            ("sockets", "--sockets"),
+            ("max_evals", "--max-evals"),
+            ("slot", "--slot"),
+            ("group_index", "--group"),
+            ("replace_gem_slot", "--replace-slot"),
+            ("replace_gem", "--replace-gem"),
+            ("best_swap", "--best-swap"),
+            ("dewater", "--dewater"),
+            ("max_tier", "--max-tier"),
+            ("include_lineage", "--lineage/--no-lineage"),
+            ("check_support", "--check-support"),
+            ("check_only", "--check-only"),
+            ("exclude_lineage_conflicts", "--exclude-conflicts"),
+            ("top", "--top"),
+        )
+        conflicts = [
+            flag
+            for param_name, flag in live_only_flags
+            if getattr(ctx.get_parameter_source(param_name), "name", None) == "COMMANDLINE"
+        ]
+        if conflicts:
+            raise typer.BadParameter(
+                f"Cannot combine --by with live PoB2 flag(s): {', '.join(conflicts)}."
+            )
 
     def _compute() -> dict[str, Any]:
+        if by_support is not None:
+            from poe2brain.knowledge.service import KnowledgeService
+
+            return (
+                KnowledgeService()
+                .match_skills_for_support(
+                    by_support.strip(),
+                    include_unobtainable=include_unobtainable,
+                )
+                .model_dump(mode="json")
+            )
         options = dict(
             slot=slot,
             group_index=group_index,
@@ -1193,15 +1336,81 @@ def pob_supports_cmd(
             include_lineage=include_lineage,
             exclude_lineage_conflicts=exclude_lineage_conflicts,
             check_support=check_support,
+            check_only=check_only,
             top_n=top,
         )
-        if optimize:
+        if optimize or swaps:
             from poe2brain.mcp.pob_tools import execute_pob_supports as run_supports
 
-            return run_supports(**options, optimize=True, sockets=sockets, max_evals=max_evals)
+            return run_supports(
+                **options, swaps=swaps, optimize=optimize, sockets=sockets, max_evals=max_evals
+            )
         return execute_pob_supports(**options)
 
     def _render(data: dict[str, Any]) -> None:
+        if by_support and by_support.strip():
+            console.print(
+                f"[bold cyan]{data['support_name']}[/bold cyan] — "
+                f"{data.get('count', 0)}/{data.get('total_compatible', 0)} compatible skills "
+                f"(PoE2 {data.get('patch')} offline RPN)"
+            )
+            if data.get("require_expression"):
+                console.print(f"  Requires : {data['require_expression']}")
+            if data.get("exclude_expression"):
+                console.print(f"  Excludes : {data['exclude_expression']}")
+            if data.get("warning"):
+                console.print(f"  [yellow]Warning:[/yellow] {data['warning']}")
+            tbl = Table(title=f"Skills compatible with {data['support_name']}")
+            tbl.add_column("Skill", style="bold cyan")
+            tbl.add_column("Matched Parts")
+            tbl.add_column("Status")
+            for row in data.get("skills") or []:
+                p_lbl = ", ".join(
+                    f"#{idx} {nm}"
+                    for idx, nm in zip(
+                        row.get("matched_parts") or [],
+                        row.get("matched_part_names") or [],
+                        strict=False,
+                    )
+                )
+                tbl.add_row(
+                    str(row["name"]),
+                    p_lbl or "—",
+                    "live" if row.get("obtainable", True) else "unobtainable",
+                )
+            console.print(tbl)
+            return
+        if swaps:
+            for label in ("clear", "pinnacle"):
+                table = Table(
+                    "Links",
+                    "Δ DPS",
+                    "Δ speed",
+                    "Δ mana/s",
+                    "Δ flasks/min",
+                    "Δ Spirit free",
+                    "Shortfalls",
+                    title=label,
+                )
+                for row in data[label]["trials"]:
+                    delta = row.get("delta", {})
+                    table.add_row(
+                        ", ".join(row["links"]),
+                        *(
+                            f"{delta[k]:+.3f}" if delta.get(k) is not None else "?"
+                            for k in (
+                                "CombinedDPS",
+                                "Speed",
+                                "ManaPerSecondCost",
+                                "FlaskUsesPerMinute",
+                                "SpiritUnreserved",
+                            )
+                        ),
+                        row.get("rejected") or str(row["shortfalls"] or "—"),
+                    )
+                console.print(table)
+            console.print(data["flask_model"])
+            return
         if optimize:
             return _render_optimization(data)
         for w in data.get("warnings", []):
@@ -1210,6 +1419,8 @@ def pob_supports_cmd(
             console.print(f"{check['name']} — {check['status']}", markup=False)
             if not check["compatible"]:
                 console.print(f"{check['failed_requirement']} {check['fix']}", markup=False)
+        if check_only:
+            return
         cur_supps = ", ".join(data.get("current_supports", [])) or "none"
         table = Table(
             title=(
@@ -1406,6 +1617,12 @@ def pob_what_if_cmd(
         int | None,
         typer.Option("--set-quality", help="Override Quality % on --edit-slot."),
     ] = None,
+    main_skill_group: Annotated[
+        int | None, typer.Option("--main-skill-group", min=1, help="1-based main skill group.")
+    ] = None,
+    main_active_skill: Annotated[
+        int | None, typer.Option("--main-active-skill", min=1, help="1-based active within group.")
+    ] = None,
     gem_edit: Annotated[
         list[str] | None,
         typer.Option(
@@ -1413,7 +1630,7 @@ def pob_what_if_cmd(
             help=(
                 'Repeatable JSON, e.g. {"skill_group": 1, "gem": "Spark", "op": "set", '
                 '"level": 20}. '
-                "Use set (level, quality, enabled), add_support, replace_support "
+                "Use set (level, quality, enabled, set1/set2/set3), add_support, replace_support "
                 "(new name in support), or remove. Groups are 1-based."
             ),
         ),
@@ -1452,6 +1669,13 @@ def pob_what_if_cmd(
             help="Also transplant mainSkill gem links from --borrow-from.",
         ),
     ] = False,
+    candidate: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--candidate",
+            help="Repeat JSON with equip_items, alloc_node_ids, dealloc_node_ids or set_config.",
+        ),
+    ] = None,
     scenario_matrix: Annotated[
         bool,
         typer.Option(
@@ -1475,6 +1699,8 @@ def pob_what_if_cmd(
             add_mod_lines=add_mod,
             remove_mod_substrings=remove_mod,
             set_quality=set_quality,
+            main_skill_group=main_skill_group,
+            main_active_skill=main_active_skill,
             gem_edits=[json.loads(edit) for edit in gem_edit] if gem_edit else None,
             alloc_node_ids=alloc_node,
             dealloc_node_ids=dealloc_node,
@@ -1486,17 +1712,39 @@ def pob_what_if_cmd(
             include_scenario_matrix=scenario_matrix,
             apply=apply,
         )
-        if solve_for is not None or target is not None:
+        if candidate or solve_for is not None or target is not None:
             from poe2brain.mcp.pob_tools import execute_pob_what_if as execute_what_if
 
             if equip_slot or item_text or item_file:
                 raise ValueError("Use --solve-for separately from an item swap")
-            return execute_what_if(**changes, solve_for=solve_for, target=target)
+            return execute_what_if(
+                **changes,
+                candidates=[json.loads(change) for change in candidate] if candidate else None,
+                solve_for=solve_for,
+                target=target,
+            )
         return execute_pob_what_if(
             **changes, equip_slot=equip_slot, item_text=item_text, item_file=item_file
         )
 
     def _render(data: dict[str, Any]) -> None:
+        if candidate:
+            from rich.text import Text
+
+            table = Table("Variant", "DPS", "EHP", "Life", "ES")
+            for row in [{"label": "Baseline", "stats": data["baseline"]}, *data["results"]]:
+                table.add_row(
+                    Text(row["label"]),
+                    *[
+                        f"{row['stats'][key]:,.1f}"
+                        for key in ("effective_dps", "total_ehp", "life", "energy_shield")
+                    ],
+                )
+            console.print(table)
+            for row in data["results"]:
+                for warning in row["warnings"]:
+                    console.print(f"{row['label']} · {warning}", markup=False)
+            return
         if solve_for is not None:
             stat = data["stat"]
             before, after = data["before_stats"][stat], data["after_stats"][stat]
@@ -1670,6 +1918,27 @@ def pob_import_character_cmd(
     _run_cli(json_output, _compute, _render, lang=lang)
 
 
+@pob_app.command("notes")
+def pob_notes_cmd(
+    url: Annotated[str, typer.Argument(help="d2core.com/poe2/planner?bd=<id>[&var=N] URL.")],
+    var: Annotated[
+        int | None, typer.Option("--var", help="1-based planner variant (overrides &var=).")
+    ] = None,
+    no_comments: Annotated[
+        bool, typer.Option("--no-comments", help="Skip pinned/author comments.")
+    ] = False,
+    json_output: JsonOpt = False,
+) -> None:
+    """Read d2core guide notes and comments as Markdown without starting PoB2."""
+    from poe2brain.pob.d2core import read_d2core_notes
+
+    _run_cli(
+        json_output,
+        lambda: read_d2core_notes(url, variant=var, include_comments=not no_comments),
+        lambda d: typer.echo(d["markdown"]),
+    )
+
+
 @pob_app.command("export")
 def pob_export_cmd(
     fmt: Annotated[
@@ -1683,20 +1952,40 @@ def pob_export_cmd(
     out_file: Annotated[
         Path | None, typer.Option("--out", "-o", help="Optional output file path.")
     ] = None,
+    drop_weapon_set: Annotated[
+        int | None,
+        typer.Option(
+            "--drop-weapon-set",
+            help=(
+                "Strip Weapon Set 1, 2, or 3 from code/xml export without mutating the slot "
+                "(e.g. 3 for PoE2DB)."
+            ),
+        ),
+    ] = None,
     slot: Annotated[str, typer.Option("--slot", help="Named PoB2 build slot.")] = "main",
     json_output: JsonOpt = False,
 ) -> None:
     """Export PoB2 code, XML, GGG .build JSON, leveling milestones or an offline HTML guide."""
 
     def _compute() -> dict[str, Any]:
-        if fmt not in (
-            "code", "xml", "ggg_json", "ggg_build_pack", "leveling_order", "learning_html"
+        fmt_aliases = {"build": "ggg_json", ".build": "ggg_json", "ggg_build": "ggg_json"}
+        norm_fmt = fmt_aliases.get(fmt.strip().lower(), fmt)
+        if norm_fmt not in (
+            "code",
+            "xml",
+            "ggg_json",
+            "ggg_build_pack",
+            "leveling_order",
+            "learning_html",
         ):
             raise ValueError(
                 f"Unsupported --format {fmt!r}; "
-                "expected code, xml, ggg_json, ggg_build_pack, leveling_order, learning_html."
+                "expected code, xml, ggg_json (alias: ggg_build/build), ggg_build_pack, "
+                "leveling_order, learning_html."
             )
-        res = execute_pob_export(get_build_service(), slot, fmt)
+        res = execute_pob_export(
+            get_build_service(), slot, norm_fmt, drop_weapon_set=drop_weapon_set
+        )
         if out_file is not None:
             out_file.parent.mkdir(parents=True, exist_ok=True)
             out_file.write_text(res["exported"], encoding="utf-8")
@@ -1704,6 +1993,8 @@ def pob_export_cmd(
         return res
 
     def _render(data: dict[str, Any]) -> None:
+        for warn in data.get("warnings") or ():
+            typer.echo(f"Warning: {warn}", err=True)
         if data.get("out_file"):
             console.print(f"Exported [{data['slot']}] ({data['format']}) -> {data['out_file']}")
         else:
@@ -2260,9 +2551,7 @@ def pob_tree_cmd(
     valid_modes = {"rank-wheels", "prune", "weapon-set", "steiner", "search"}
     clean_mode = mode.strip().lower()
     if clean_mode not in valid_modes:
-        raise typer.BadParameter(
-            f"Unsupported --mode {mode!r}. Choose from {sorted(valid_modes)}."
-        )
+        raise typer.BadParameter(f"Unsupported --mode {mode!r}. Choose from {sorted(valid_modes)}.")
 
     def _compute() -> dict[str, Any]:
         if clean_mode == "search" or any(
@@ -2420,6 +2709,8 @@ def pob_ablate_cmd(
         table.add_column("Notes")
         for row in data.get("entries") or []:
             notes = list(row.get("notes") or [])
+            if row.get("blindspot_note"):
+                notes.append(row["blindspot_note"])
             if row.get("path_contribution"):
                 notes.insert(0, f"path (+{row.get('orphaned_nodes', 0)} orphaned)")
             table.add_row(
@@ -2447,6 +2738,8 @@ def pob_ablate_cmd(
                     f"{prow['synergy_ehp_pct']:+.2f}%",
                 )
             console.print(ptable)
+        for finding in data.get("pob_blindspots", ()):
+            console.print(f"  {finding['skill_or_item']}: {finding['reason']}", markup=False)
         for note in data.get("summary_notes") or []:
             console.print(f"  [yellow]Note:[/yellow] {note}")
 
@@ -2614,3 +2907,83 @@ def pob_verify_cmd(
     _run_cli(json_output, _compute, _render, lang=lang)
     if mismatch_exit:
         raise typer.Exit(code=1)
+
+
+@pob_app.command("sync-verify")
+def pob_sync_verify_cmd(
+    target: str,
+    builds_dir: Annotated[Path | None, typer.Option("--dir")] = None,
+    sha256: Annotated[str | None, typer.Option("--sha256", help="Expected file digest.")] = None,
+    json_output: JsonOpt = False,
+) -> None:
+    """Verify an exact desktop build name or XML path under Builds."""
+    from poe2brain.pob.local_sync import verify_desktop_build
+
+    def render(row: dict) -> None:
+        console.print(f"{row['path']}  ({row['size_bytes']} bytes, valid XML)", markup=False)
+        console.print(
+            f"{row['character_name'] or row['name']} · level {row['level']} {row['class_name']}",
+            markup=False,
+        )
+        console.print(f"SHA-256  {row['sha256']}", soft_wrap=True)
+
+    _run_cli(
+        json_output,
+        lambda: verify_desktop_build(target, builds_dir=builds_dir, sha256=sha256),
+        render,
+    )
+
+
+@pob_app.command("diff")
+def pob_diff_cmd(
+    build_a: str,
+    build_b: str,
+    builds_dir: Annotated[Path | None, typer.Option("--dir", help="Desktop Builds folder.")] = None,
+    json_output: JsonOpt = False,
+) -> None:
+    """Compare XML files, saved builds or PoB2 share codes."""
+    from rich.text import Text
+
+    from poe2brain.pob.diff import diff_builds
+    from poe2brain.pob.service import get_default_build_service
+
+    def render(data: dict) -> None:
+        table = Table("Metric", "A", "B", "B − A")
+        for metric, row in data["stats"].items():
+            table.add_row(metric, f"{row['a']:,.2f}", f"{row['b']:,.2f}", f"{row['delta']:+,.2f}")
+        console.print(table)
+
+        def display(value: Any) -> str:
+            if isinstance(value, list):
+                return "\n".join(map(display, value)) or "—"
+            if isinstance(value, dict):
+                return "\n".join(f"{k}  {display(v)}" for k, v in value.items()) or "—"
+            if isinstance(value, bool):
+                return "on" if value else "off"
+            return "—" if value is None else str(value)
+
+        changes = Table("Changes", "A", "B", show_lines=True)
+        for key in ("passives", "keystones"):
+            row = data[key]
+            if row["removed"] or row["added"]:
+                changes.add_row(
+                    key,
+                    Text(", ".join(map(str, row["removed"])) or "—"),
+                    Text(", ".join(map(str, row["added"])) or "—"),
+                )
+        for key in ("gear", "skills", "profile"):
+            for name, pair in data[key].items():
+                changes.add_row(
+                    Text(f"{key} · {name}"),
+                    *(Text(display(pair[side])) for side in ("a", "b")),
+                )
+        changes.add_row(
+            "Conditions", *(Text(display(data["conditions"][side])) for side in ("a", "b"))
+        )
+        console.print(changes)
+
+    _run_cli(
+        json_output,
+        lambda: diff_builds(get_default_build_service(), build_a, build_b, builds_dir=builds_dir),
+        render,
+    )

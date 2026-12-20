@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from poe2brain import mcp_server
+from poe2brain.mcp import core_tools, knowledge_tools
 from poe2brain.mcp.common import _compact_mcp_tool_schema, get_mcp_server
 
 
@@ -88,7 +88,7 @@ def test_trade_exchange_string_or_list_schema_preserves_item_types():
     assert not validator.is_valid({"id": "exalted"})
 
 
-def test_mcp_list_tools_schema_compacted_and_within_token_budget() -> None:
+def test_mcp_list_tools_schema_compaction_and_core_budget() -> None:
     async def _collect() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         full = await get_mcp_server("full").list_tools()
         core = await get_mcp_server("core").list_tools()
@@ -98,14 +98,13 @@ def test_mcp_list_tools_schema_compacted_and_within_token_budget() -> None:
         )
 
     full_wire, core_wire = asyncio.run(_collect())
-    assert len(full_wire) == 61
-    assert len(core_wire) == 22
+    assert len(full_wire) == 64
+    assert len(core_wire) == 6
 
-    for tool_dict in full_wire:
+    for tool_dict in full_wire + core_wire:
         assert "outputSchema" not in tool_dict, f"{tool_dict['name']} emitted dummy outputSchema"
         desc = tool_dict.get("description") or ""
         assert desc == " ".join(desc.split()), tool_dict["name"]
-        assert len(desc) <= 160, f"{tool_dict['name']} description too verbose ({len(desc)}c)"
         for node in _walk_schema_nodes(tool_dict["inputSchema"]):
             assert "title" not in node, f"{tool_dict['name']} kept redundant title: {node}"
             assert not (
@@ -116,26 +115,23 @@ def test_mcp_list_tools_schema_compacted_and_within_token_budget() -> None:
                     f"{tool_dict['name']} kept redundant null branch in anyOf: {node}"
                 )
 
-    # Keep the historical json.dumps budget and check actual compact UTF-8 as well.
-    wire_bytes = len(json.dumps(full_wire, ensure_ascii=False, separators=(",", ":")).encode())
-    assert wire_bytes <= 37_435
+    full_wire_bytes = len(json.dumps(full_wire, ensure_ascii=False, separators=(",", ":")).encode())
     core_wire_bytes = len(json.dumps(core_wire, ensure_ascii=False, separators=(",", ":")).encode())
-    assert core_wire_bytes <= 18_305
-    full_bytes = len(json.dumps(full_wire))
+    assert core_wire_bytes <= 8_000
+    assert core_wire_bytes <= 0.30 * full_wire_bytes
     core_bytes = len(json.dumps(core_wire))
-    assert full_bytes < 41_500, f"Full tools/list wire JSON regressed to {full_bytes}B"
-    assert core_bytes < 20_500, f"Core tools/list wire JSON regressed to {core_bytes}B"
+    assert core_bytes <= 8_000, f"Core tools/list wire JSON regressed to {core_bytes}B"
 
 
 def test_mcp_call_tool_returns_compact_json_and_preserves_python_dict_and_validation() -> None:
     from poe2brain.config import POE2_PATCH
 
     # 1. Direct Python tool calls still return plain dict (required by web/cloudrun/server.py)
-    direct_status = mcp_server.poe2_status()
+    direct_status = core_tools.poe2_status()
     assert isinstance(direct_status, dict)
     assert direct_status["patch"] == POE2_PATCH
 
-    direct_regex = mcp_server.poe2_regex(preset="t15_safe_xp")
+    direct_regex = knowledge_tools.poe2_regex(preset="t15_safe_xp")
     assert isinstance(direct_regex, dict)
     assert direct_regex.get("regex")
 

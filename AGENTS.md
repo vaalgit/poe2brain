@@ -17,7 +17,8 @@ Pull requests back to this repository are welcome.
 
 # poe2brain — Agent Guide
 
-- **Data:** Return SQLite/PoB2 outputs with explicit gaps (`None`, never `0.0`). Rebuild gamedata via `uv run python scripts/sync_gamedata.py`; never hand-edit prose or commit live snapshots.
+- **CLI:** 148 commands, including `poe2 ninja anomalies`.
+- **Data:** Return SQLite/PoB2 outputs with explicit gaps (`None`, never `0.0`). Rebuild gamedata via `uv run python scripts/sync_gamedata.py` (`--refresh-poe2db-overlays` re-fetches the verbatim `data/overlays/*.json` PoE2DB backfills); never hand-edit prose or commit live snapshots.
 - **Mechanics:** Parse synced GGG text (`crafting/mechanics.py`); never hardcode per-item solver tables (`tests/test_repo_invariants.py`).
 - **Isolation & ToS:** Mutable caches go in `POE2BRAIN_CACHE_DIR`; tests never touch user filters. Vendor only permissive MIT/BSD/Apache upstream code. Strictly out-of-game (no `POESESSID`, memory inspection, OCR, or input automation).
 - **Headers:** Every tracked `src/poe2brain/**/*.py` file must begin with the canonical 2-line `SPDX-License-Identifier: GPL-3.0-only` + `Section 7 attribution terms in ATTRIBUTION.md.` header (`scripts/check_legal.py`).
@@ -28,6 +29,8 @@ Pull requests back to this repository are welcome.
 ./scripts/bootstrap_pob2.sh && ./scripts/build_craft_core.sh
 uv run ruff check . && uv run python scripts/check_legal.py && uv run pytest -v && uv run poe2 version --json
 ```
+
+Discovery engine gates (Recall@20, Explanation, Noise@20, rename invariance): `uv run python -m benchmarks.discovery.runners --out /tmp/disc --report`.
 
 ## Release verification
 

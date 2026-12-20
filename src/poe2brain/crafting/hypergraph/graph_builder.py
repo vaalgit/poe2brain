@@ -21,7 +21,9 @@ from poe2brain.crafting.hypergraph.models import (
 )
 from poe2brain.crafting.mdp_solver import (
     _RARITY_TO_INT,
+    ForgeLocks,
     MdpAction,
+    PendingTransfer,
     PriceBook,
     Whittle,
     _HitMaskTagsMixin,
@@ -58,7 +60,9 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
         init_state: CraftingState,
         extra_protected_mods: Sequence[CraftingMod] = (),
         extra_protected_penalty_ex: float = 0.0,
+        exploit_mode: bool = False,
     ) -> None:
+        self.exploit_mode = exploit_mode
         self.engine = engine
         self.base = base
         self.ilvl = ilvl
@@ -339,6 +343,11 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
             self._min_lvl_lut = ()
 
         self.actions: list[MdpAction] = self._compile_actions()
+        self._forge_actions = [
+            a
+            for a in self.actions
+            if a.kind in (OperatorKind.FORGEMARK, OperatorKind.FRACTURE_TRANSFER)
+        ]
         self._actions_normal = [
             a for a in self.actions if a.kind in (OperatorKind.TRANSMUTE, OperatorKind.ALCHEMY)
         ]
@@ -642,7 +651,9 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
         rem_nonhits = p_cnt + s_cnt - hit_p - hit_s - self.imp_prot_p - self.imp_prot_s
         if has_fractured:
             rem_nonhits -= self.fixed_frac_junk_p + self.fixed_frac_junk_s
-        if (
+        if isinstance(has_fractured, ForgeLocks):
+            rem_nonhits -= has_fractured.prefixes + has_fractured.suffixes
+        elif (
             has_fractured
             and locked_hit_mask == 0
             and self.fixed_frac_junk_p + self.fixed_frac_junk_s == 0
@@ -773,6 +784,7 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
         if can_restart or include_normal_anchor or init_abs[0] == 0:
             normal_id = _intern(normal_abs)
         init_id = _intern(init_abs)
+        recipes = self._initial_recipes(init_abs, _intern, _HyperTransition)
 
         min_trans = min((a.cost_ex for a in self._actions_normal), default=1.0)
         min_fresh_rare_cost = self.base_cost_ex + min_trans + 3.0
@@ -998,6 +1010,16 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
             ] = {}
             st_trs: list[_HyperTransition] = []
 
+            if isinstance(has_frac, PendingTransfer):
+                for a in self._forge_actions:
+                    if a.transfer_cleanup and a.remaining_marks == has_frac.remaining_marks:
+                        _add_general_action(st, st_trs, rem_cache, a)
+                transitions[sid] = st_trs
+                continue
+            if rarity_int == 2 and not has_frac and not desec and jp_idx < 0:
+                for a in self._forge_actions:
+                    if not a.transfer_cleanup:
+                        _add_general_action(st, st_trs, rem_cache, a)
             if rarity_int == 0:
                 for a in self._actions_normal:
                     if a.kind == OperatorKind.TRANSMUTE:
@@ -1179,6 +1201,11 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
                         _add_general_action(st, st_trs, rem_cache, a)
 
             transitions[sid] = st_trs
+
+        if recipes and init_id != _TERM_ID:
+            states.append(states[init_id])
+            transitions.append(transitions[init_id] + recipes)
+            init_id = len(states) - 1
 
         # Finalize factored Chaos add table (replacing any uncomputed False with None)
         self._chaos_add_outs = [

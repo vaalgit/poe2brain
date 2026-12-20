@@ -35,7 +35,9 @@ def run_uninstall(
                 changed = (
                     _remove_codex_toml_entry(p, dry_run=dry_run)
                     if client == "codex"
-                    else _remove_json_mcp_entry(p, dry_run=dry_run)
+                    else _remove_json_mcp_entry(
+                        p, key="mcp" if client == "opencode" else "mcpServers", dry_run=dry_run
+                    )
                 )
                 if changed:
                     removed_mcp.append(str(p))
@@ -56,5 +58,5 @@ def run_uninstall(
         "cache_dir": str(cache_dir),
         "cache_existed": cache_existed,
         "cache_removed": cache_removed,
-        "final_step_delete_repo": delete_cmd,
+        "final_step_delete_repo": delete_cmd if (root / "pyproject.toml").is_file() else None,
     }

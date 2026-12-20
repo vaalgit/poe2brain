@@ -38,6 +38,7 @@ from poe2brain.config import (
 )
 from poe2brain.models.common import UpdateStatus
 from poe2brain.setup.mcp_clients import _posix_path_str, resolve_uv_executable
+from poe2brain.setup.skill_installer import SUPPORTED_SKILL_HOSTS, resolve_host_skill_dir
 
 CN_PYPI_INDEX_URL = "https://mirrors.aliyun.com/pypi/simple/"
 CN_PYPI_FALLBACK_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
@@ -173,9 +174,8 @@ def detect_package_manager(
     prefix_norm = str(prefix_val).replace("\\", "/").lower()
     combined = f"{exe_norm}\n{prefix_norm}"
 
-    if ("/uv/" in combined or "/uv-cache/" in combined) and (
-        "/archive-v" in combined or "/environments-v" in combined
-    ):
+    # UV_CACHE_DIR may put the versioned uv environment under any parent.
+    if re.search(r"/(?:archive|environments)-v\d+/", combined):
         return "uvx"
     if "/uv/tools/" in combined:
         return "uv_tool"
@@ -1300,14 +1300,13 @@ def maybe_sync_installed_setup_on_version_change(
     src_skill_dir = _resolve_bundled_skill_dir(repo_dir)
     src_plugin_json = _resolve_bundled_plugin_json(repo_dir)
     synced: list[str] = []
+    sync_failed = False
 
     if src_skill_dir is not None:
         src_skill_md = src_skill_dir / "SKILL.md"
         src_refs_dir = src_skill_dir / "references"
-        for target_skill_dir in (
-            user_home / ".agents" / "skills" / "poe2brain",
-            user_home / ".claude" / "skills" / "poe2brain",
-        ):
+        for host in SUPPORTED_SKILL_HOSTS:
+            target_skill_dir = resolve_host_skill_dir(host, home_dir=user_home)
             target_skill_md = target_skill_dir / "SKILL.md"
             if not target_skill_md.is_file():
                 continue
@@ -1325,7 +1324,7 @@ def maybe_sync_installed_setup_on_version_change(
                         if not dst_ref.is_symlink() and _copy_file_if_changed(ref_file, dst_ref):
                             synced.append(str(dst_ref))
             except OSError:
-                continue
+                sync_failed = True
 
     if src_plugin_json is not None:
         plugin_target = user_home / ".gemini" / "config" / "plugins" / "poe2brain" / "plugin.json"
@@ -1339,10 +1338,11 @@ def maybe_sync_installed_setup_on_version_change(
                     if _copy_file_if_changed(src_plugin_json, plugin_target):
                         synced.append(str(plugin_target))
             except OSError:
-                pass
+                sync_failed = True
 
-    cached["synced_setup_version"] = __version__
-    _write_update_cache_file(cache_path, cached)
+    if not sync_failed:
+        cached["synced_setup_version"] = __version__
+        _write_update_cache_file(cache_path, cached)
     return synced
 
 

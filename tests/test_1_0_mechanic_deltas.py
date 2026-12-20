@@ -37,6 +37,7 @@ from poe2brain.pob.audit import (  # noqa: E402
     is_pob2_1_0_calc_drift_active,
 )
 from poe2brain.pob.hc_audit import _evaluate_hc_rip_risks  # noqa: E402
+from poe2brain.pob.service import BuildService  # noqa: E402
 
 OFFICIAL_1_0_PN_URL = "https://pathofexile2.com/community/post/683"
 
@@ -161,6 +162,12 @@ def test_layer1_mechanics_facts_json_and_sqlite_have_official_1_0_deltas(tmp_pat
     by_slug = {f["slug"]: f for f in raw_facts}
     assert len(by_slug) == len(raw_facts), "Duplicate slugs in mechanics_facts.json"
 
+    for slug in ("charms_replace_utility_flasks", "uniques_1_0_major_reworks_and_spirit_nerfs"):
+        rule = by_slug[slug]["poe2_live_rule"]
+        assert "Melting Maelstrom" in rule and "1 active Flask Effect" in rule
+        assert "1.0.0c Hotfix 2" in rule and "self-damage can no longer be blocked" in rule
+        assert "https://pathofexile2.com/community/post/13417" in by_slug[slug]["source_ref"]
+
     unpacked = {
         "stealth_ambushing_high_alert_1_0": ("High Alert", "1250 ms", "0.5s", "30%", "Presence"),
         "traps_detonation_limit_1_0": (
@@ -188,7 +195,7 @@ def test_layer1_mechanics_facts_json_and_sqlite_have_official_1_0_deltas(tmp_pat
             "4s",
         ),
     }
-    assert len(raw_facts) == 118
+    assert len(raw_facts) == 158
     assert all(c.get("pob2_calc_status") != "stale_until_pob2_1_0" for c in raw_facts)
     trap_flux = by_slug["crafting_trap_weapons_and_fluxes_1_0"]
     assert trap_flux["changed_in_patch"] == "1.0.0"
@@ -387,8 +394,9 @@ def test_layer1_mechanics_facts_json_and_sqlite_have_official_1_0_deltas(tmp_pat
 
     # A1: Local Sceptre Spirit (-100/-50) vs ONLY Embrace the Night = 0 global Spirit
     spirit_card = by_slug["spirit_reservation_and_weapon_sets"]
-    assert "ONLY the Embrace the Night keystone sets total global Spirit to 0" in (
-        spirit_card["poe2_live_rule"]
+    assert (
+        "ONLY the Embrace the Night keystone sets total global Spirit to 0"
+        in (spirit_card["poe2_live_rule"])
     )
     assert "100% reduced local Sceptre Spirit" in spirit_card["poe2_live_rule"]
     assert "50% reduced local Sceptre Spirit" in spirit_card["poe2_live_rule"]
@@ -503,8 +511,9 @@ def test_layer1_mechanics_facts_json_and_sqlite_have_official_1_0_deltas(tmp_pat
         assert needle in league_card["poe2_live_rule"], f"Missing A10 league detail: {needle}"
 
     qual_card = by_slug["quality_multiplicative_more"]
-    assert "explicitly exempt Gemling Legionnaire external Quality grants" in (
-        qual_card["poe2_live_rule"]
+    assert (
+        "explicitly exempt Gemling Legionnaire external Quality grants"
+        in (qual_card["poe2_live_rule"])
     )
 
     # Verify explain_mechanic over a SQLite DB built from the updated mechanics_facts.json
@@ -566,10 +575,7 @@ def test_layer1_mechanics_facts_json_and_sqlite_have_official_1_0_deltas(tmp_pat
 
 def test_day_one_combos_in_bundled_mechanics() -> None:
     facts_path = REPO_ROOT / "data/mechanics_facts.json"
-    cards = {
-        card["slug"]: card
-        for card in json.loads(facts_path.read_text(encoding="utf-8"))
-    }
+    cards = {card["slug"]: card for card in json.loads(facts_path.read_text(encoding="utf-8"))}
     cases = {
         "freeze consumption": (
             "freeze_consumption_and_fragmentation_rounds_1_0",
@@ -808,12 +814,10 @@ def test_charm_slot_regex_and_unparsed_filter_support_charms_1_to_6() -> None:
 def test_layer2_drift_gate_active_on_pre_1_0_tree_and_auto_disables_on_1_0() -> None:
     assert is_pob2_1_0_calc_drift_active(loaded_tree_version="0_5") is True
     assert (
-        is_pob2_1_0_calc_drift_active(loaded_tree_version="1_0", has_native_1_0_data=False)
-        is True
+        is_pob2_1_0_calc_drift_active(loaded_tree_version="1_0", has_native_1_0_data=False) is True
     )
     assert (
-        is_pob2_1_0_calc_drift_active(loaded_tree_version="1_0", has_native_1_0_data=True)
-        is False
+        is_pob2_1_0_calc_drift_active(loaded_tree_version="1_0", has_native_1_0_data=True) is False
     )
     assert (
         is_pob2_1_0_calc_drift_active(loaded_tree_version="1_0_0", has_native_1_0_data=True)
@@ -981,6 +985,10 @@ def test_layer2_all_1_0_calc_drift_warnings_fire_and_auto_disable() -> None:
     assert "0.667x" in wither_reason and "-33.3%" in wither_reason
     assert "Withering Disintegration" in wither_reason
 
+    maelstrom = by_code["pob2_1_0_drift_melting_maelstrom"].reason
+    assert "1 active Flask Effect" in maelstrom
+    assert "1.0.0c Hotfix 2" in maelstrom and "self-damage can no longer be blocked" in maelstrom
+
     # Verify official EN names on Targes, Rune of Liberation, Aldur's Legacy
     assert "Targes" in by_code["pob2_1_0_drift_round_shield_parry"].reason
     assert "Rune of Liberation" in by_code["pob2_1_0_drift_charm_slots_liberation"].reason
@@ -1012,6 +1020,42 @@ def test_layer2_all_1_0_calc_drift_warnings_fire_and_auto_disable() -> None:
     assert ov_by_code["pob2_1_0_drift_withered_chaos_hit"].severity == "info"
     assert "patch_1_0_overlay" in ov_by_code["pob2_1_0_drift_withered_chaos_hit"].reason
     assert ov_by_code["pob2_1_0_drift_critical_weakness"].severity == "info"
+
+
+def test_melting_maelstrom_hotfix_warning_on_equipped_flask(
+    shared_pob_service: BuildService,
+) -> None:
+    slot = "maelstrom_hotfix"
+    code = "pob2_1_0_drift_melting_maelstrom"
+    shared_pob_service.create_character("Sorceress", level=90, slot=slot)
+    assert code not in shared_pob_service.audit_build(slot=slot).warning_codes
+    shared_pob_service.equip_item(
+        "Rarity: UNIQUE\nMelting Maelstrom\nUltimate Mana Flask\nImplicits: 0\n"
+        "Deals 25% of current Mana as Chaos Damage to you when Effect ends",
+        target_slot="Flask 2",
+        slot=slot,
+        active=True,
+    )
+    for lang, terms in (
+        (
+            "en",
+            (
+                "1 active Flask Effect",
+                "can no longer be blocked",
+                "Chaos Resistance",
+                "CI",
+                "recovery",
+            ),
+        ),
+        ("zh-CN", ("1 层药剂效果", "无法格挡", "混沌抗性", "异灵之体", "回复")),
+    ):
+        audit = shared_pob_service.audit_build(slot=slot, lang=lang)
+        (warning,) = [w for w in audit.unmodeled_mechanics if w.code == code]
+        assert warning.severity == "high" and "Melting Maelstrom" in warning.skill_or_item
+        assert "1.0.0c Hotfix 2" in warning.reason
+        assert "https://pathofexile2.com/community/post/13417" in warning.reason
+        for term in terms:
+            assert term in warning.reason
 
 
 def test_layer2_1_0_hotfix_precision_warnings() -> None:
@@ -1138,9 +1182,7 @@ def test_layer4_verify_mechanics_uses_dynamic_tree_and_1_0_probes(tmp_path: Path
                 assert by_slug["poison_impale_armour_break_freeze_pin_1_0"].pending_1_0_probes
                 assert any(
                     "BasePoisonDuration == 4" in p
-                    for p in by_slug[
-                        "poison_impale_armour_break_freeze_pin_1_0"
-                    ].pending_1_0_probes
+                    for p in by_slug["poison_impale_armour_break_freeze_pin_1_0"].pending_1_0_probes
                 )
                 assert by_slug["ignite_flammability_system"].pending_1_0_probes
                 assert by_slug["charms_replace_utility_flasks"].pending_1_0_probes

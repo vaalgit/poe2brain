@@ -916,19 +916,18 @@ def diff_passive_nodes(
     slot: str = "main",
     include_path: bool = False,
     include_dependents: bool = False,
+    extra_fields: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    return dict(
-        service.bridge.call(
-            "diff_passive_nodes",
-            {
-                "slot": slot,
-                "addNodeIds": [int(n) for n in (add_node_ids or [])],
-                "removeNodeIds": [int(n) for n in (remove_node_ids or [])],
-                "includePath": include_path,
-                "includeDependents": include_dependents,
-            },
-        )
-    )
+    payload: dict[str, Any] = {
+        "slot": slot,
+        "addNodeIds": [int(n) for n in (add_node_ids or [])],
+        "removeNodeIds": [int(n) for n in (remove_node_ids or [])],
+        "includePath": include_path,
+        "includeDependents": include_dependents,
+    }
+    if extra_fields:
+        payload["extraFields"] = [str(f) for f in extra_fields if f]
+    return dict(service.bridge.call("diff_passive_nodes", payload))
 
 
 def explain_calc(
@@ -1038,6 +1037,7 @@ def rank_support_gems(
     exclude_lineage_conflicts: bool = False,
     top_n: int = 15,
     check_support: str | None = None,
+    check_only: bool = False,
 ) -> SupportGemRankingReport:
     """Rank every compatible PoE2 Support Gem (Tier I-III + Lineage) for `group_index`,
     returning DPS/EHP deltas alongside Mana sustain, Spirit reservation, and Lineage conflicts.
@@ -1060,14 +1060,33 @@ def rank_support_gems(
         "rankByDps": True,
         "topN": top_n if top_n and top_n >= 1 else 15,
     }
+    if check_only:
+        if not (check_support or "").strip():
+            raise ValueError("check_only requires --check-support (check_support)")
+        params["checkOnly"] = True
+        params["rankByDps"] = False
     if check_support is not None:
-        params["checkSupport"] = check_support.strip()
+        raw_check = check_support.strip()
+        if raw_check and not raw_check.isascii():
+            from poe2brain.i18n.resolver import resolve_entity
+
+            resolved_check = resolve_entity(raw_check, category="skill")
+            if resolved_check:
+                raw_check = resolved_check
+        params["checkSupport"] = raw_check
     if norm_group_index is not None:
         params["groupIndex"] = norm_group_index
     if norm_replace_slot is not None:
         params["gemSlot"] = norm_replace_slot
     if replace_gem and str(replace_gem).strip():
-        params["replaceGem"] = str(replace_gem).strip()
+        raw_replace = str(replace_gem).strip()
+        if not raw_replace.isascii():
+            from poe2brain.i18n.resolver import resolve_entity
+
+            resolved_replace = resolve_entity(raw_replace, category="skill")
+            if resolved_replace:
+                raw_replace = resolved_replace
+        params["replaceGem"] = raw_replace
     if norm_max_tier is not None:
         params["maxTier"] = norm_max_tier
 
@@ -1175,6 +1194,9 @@ def rank_support_gems(
         dewatered=dewater,
         max_tier=norm_max_tier,
         include_lineage=include_lineage,
+        baseline_verified=(
+            bool(res["baselineVerified"]) if res.get("baselineVerified") is not None else None
+        ),
         total_valid=int(res.get("totalValid") or res.get("count") or len(cands)),
         candidates=cands,
         warnings=warnings,

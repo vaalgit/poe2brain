@@ -8,6 +8,8 @@ from functools import lru_cache
 from typing import Any
 
 from poe2brain.config import POE2_PATCH
+from poe2brain.knowledge.semantics import game_semantics
+from poe2brain.knowledge.semantics import natural_gem_level as natural_gem_level
 from poe2brain.models.common import AffixSide, StatRollRange
 from poe2brain.models.items import (
     ItemRarity,
@@ -36,6 +38,7 @@ EE2_CATEGORY_TO_TRADE: dict[str, str] = {
     "Shield": "armour.shield",
     "Tower Shield": "armour.shield",
     "Crest Shield": "armour.shield",
+    "CrestShield": "armour.shield",
     "Targe": "armour.shield",
     "Round Shield": "armour.shield",  # soft alias for official 1.0 Targes
     "Buckler": "armour.buckler",
@@ -65,8 +68,8 @@ EE2_CATEGORY_TO_TRADE: dict[str, str] = {
     "Spear": "weapon.spear",
     "Flail": "weapon.flail",
     "Talisman": "weapon.talisman",
-    "Trap": "weapon",
-    "TrapTool": "weapon",
+    "Trap": "weapon.trap",
+    "TrapTool": "weapon.trap",
     "Flask": "flask",
     "Life Flask": "flask.life",
     "Mana Flask": "flask.mana",
@@ -88,6 +91,16 @@ EE2_CATEGORY_TO_TRADE: dict[str, str] = {
 SLOT_ALIASES_TO_TRADE: dict[str, str] = {
     "weapon 1": "weapon",
     "weapon 2": "armour",
+    "weapon 1 swap": "weapon",
+    "weapon 2 swap": "armour",
+    "weapon swap 1": "weapon",
+    "weapon swap 2": "armour",
+    "weapon 1 set 2": "weapon",
+    "weapon 2 set 2": "armour",
+    "weapon 1 set 3": "weapon",
+    "weapon 2 set 3": "armour",
+    "mainhand swap": "weapon",
+    "offhand swap": "armour",
     "weapon": "weapon",
     "weapons": "weapon",
     "one hand melee": "weapon.onemelee",
@@ -158,9 +171,9 @@ SLOT_ALIASES_TO_TRADE: dict[str, str] = {
     "flails": "weapon.flail",
     "talisman": "weapon.talisman",
     "talismans": "weapon.talisman",
-    "trap": "weapon",
-    "traps": "weapon",
-    "traptool": "weapon",
+    "trap": "weapon.trap",
+    "traps": "weapon.trap",
+    "traptool": "weapon.trap",
     "claw": "weapon.claw",
     "claws": "weapon.claw",
     "dagger": "weapon.dagger",
@@ -221,6 +234,20 @@ SLOT_ALIASES_TO_TRADE: dict[str, str] = {
     "card": "card",
     "divination card": "card",
     # Chinese category/slot aliases
+    "任何武器": "weapon",
+    "任意单手近战武器": "weapon.onemelee",
+    "任意双手近战武器": "weapon.twomelee",
+    "任意远程武器": "weapon.ranged",
+    "任意施法者武器": "weapon.caster",
+    "任何护甲": "armour",
+    "任何配件": "accessory",
+    "任何宝石": "gem",
+    "任何珠宝": "jewel",
+    "任意药剂": "flask",
+    "任意终局物品": "map",
+    "任何通货": "currency",
+    "任何增幅器": "currency.socketable",
+    "徒手": "weapon.unarmed",
     "戒指": "accessory.ring",
     "项链": "accessory.amulet",
     "腰带": "accessory.belt",
@@ -257,7 +284,7 @@ SLOT_ALIASES_TO_TRADE: dict[str, str] = {
     "单手剑": "weapon.onesword",
     "双手剑": "weapon.twosword",
     "匕首": "weapon.dagger",
-    "陷阱": "weapon",
+    "陷阱": "weapon.trap",
     "珠宝": "jewel",
     "药剂": "flask",
     "生命药剂": "flask.life",
@@ -282,7 +309,7 @@ _ITEM_CLASS_TO_CATEGORY_CI: dict[str, str] = {
 WIKI_MARKUP_RE = re.compile(r"\[([^\]|]+)\|?([^\]]*)\]")
 QUALITY_HEADER_RE = re.compile(r"^Quality(?:\s*\((?P<qtype>[^)]+)\))?:\s*[+-]?(?P<val>\d+)%")
 REQUIRES_RE = re.compile(
-    r"^Requires:\s*(?:Level[^\d,]*(?P<level>\d+))?"
+    r"^(?:Requires:?|Requirements:)\s*(?:Level[^\d,]*(?P<level>\d+))?"
     r"(?:.*?\b(?P<str>\d+)\s*(?:\([^)]+\)\s*)?(?:Strength|Str)\b)?"
     r"(?:.*?\b(?P<dex>\d+)\s*(?:\([^)]+\)\s*)?(?:Dexterity|Dex)\b)?"
     r"(?:.*?\b(?P<int>\d+)\s*(?:\([^)]+\)\s*)?(?:Intelligence|Int)\b)?",
@@ -341,6 +368,11 @@ _UNRECOGNIZED_CHECK_DOMAINS = frozenset(
         ModDomain.CORRUPTED,
     }
 )
+
+
+def base_equipment_profile(base_type: str) -> tuple[str, Mapping[str, Any], tuple[str, ...]]:
+    base = game_semantics().base(base_type)
+    return (base.item_class, base.properties, base.implicits) if base else ("", {}, ())
 
 
 @lru_cache(maxsize=512)
@@ -477,6 +509,14 @@ def resolve_slot_or_category(slot_or_category: str | None) -> str | None:
     low = raw.lower()
     if low in SLOT_ALIASES_TO_TRADE:
         return SLOT_ALIASES_TO_TRADE[low]
+    if re.fullmatch(r"jewel\s+\d+", low):
+        return "jewel"
+    if not raw.isascii():
+        from poe2brain.i18n.slang import ZH_ITEM_CLASS_MAP
+
+        item_class = ZH_ITEM_CLASS_MAP.get(raw)
+        if item_class in ITEM_CLASS_TO_CATEGORY:
+            return ITEM_CLASS_TO_CATEGORY[item_class][1]
     if low in _EE2_CATEGORY_TO_TRADE_CI:
         return _EE2_CATEGORY_TO_TRADE_CI[low]
     if low in _ITEM_CLASS_TO_CATEGORY_CI:
@@ -632,9 +672,9 @@ def _parse_rarity(r_str: str) -> ItemRarity:
 
 def parse_clipboard_item(raw_text: str, bundle: EE2Bundle | None = None) -> ParsedItem:
     """Parse PoE2 Ctrl+C or Ctrl+Alt+C clipboard text into a Pydantic `ParsedItem`."""
-    if bundle is None:
-        from poe2brain.cli._fast_trade import fast_parse_clipboard_item_dict
+    from poe2brain.cli._fast_trade import _gem_socket_count, fast_parse_clipboard_item_dict
 
+    if bundle is None:
         return ParsedItem.model_validate(fast_parse_clipboard_item_dict(raw_text))
 
     # Local import avoids circular module import at load time
@@ -759,6 +799,9 @@ def parse_clipboard_item(raw_text: str, bundle: EE2Bundle | None = None) -> Pars
     fractured = False
     mirrored = False
     veiled_desecrated = False
+    from poe2brain.knowledge.affinities import granted_affinity
+
+    affinities = []
     granted_skills: list[str] = []
     mods: list[ParsedMod] = []
     unrecognized_mods: list[str] = []
@@ -801,6 +844,9 @@ def parse_clipboard_item(raw_text: str, bundle: EE2Bundle | None = None) -> Pars
         )
         matched = match_mod_line(clean_text, domain=match_dom, bundle=bundle)
         tids = list(matched.trade_ids) if matched else []
+        if match_dom == "explicit" and (affinity := granted_affinity(clean_text)):
+            affinities.append(affinity)
+            tids = [affinity["trade_stat_id"]]
         if (
             not tids
             and eff_domain in _UNRECOGNIZED_CHECK_DOMAINS
@@ -861,13 +907,13 @@ def parse_clipboard_item(raw_text: str, bundle: EE2Bundle | None = None) -> Pars
             if first.startswith("Sockets:"):
                 sock_spec = first.split(":", 1)[1].strip()
                 if is_gem_like:
-                    gem_sockets = len([tok for tok in sock_spec.split() if tok])
+                    gem_sockets = _gem_socket_count(sock_spec)
                 else:
                     rune_sockets = sock_spec.count("S")
                 continue
 
-        if first.startswith("Requires:"):
-            if rm := REQUIRES_RE.match(first):
+        if first.startswith(("Requires:", "Requires Level", "Requirements:")):
+            if rm := REQUIRES_RE.match(" ".join(sec)):
                 requirements = ItemRequirements(
                     level=int(rm.group("level") or 0),
                     strength=int(rm.group("str") or 0),
@@ -887,7 +933,7 @@ def parse_clipboard_item(raw_text: str, bundle: EE2Bundle | None = None) -> Pars
                     if m_sp := re.search(r"(\d+)\s+Spirit", line):
                         spirit_reservation = int(m_sp.group(1))
                 elif line.startswith("Sockets:"):
-                    gem_sockets = len([tok for tok in line.split(":", 1)[1].split() if tok])
+                    gem_sockets = _gem_socket_count(line.split(":", 1)[1])
                 elif line == "Corrupted":
                     corrupted = True
                 elif line == "Twice Corrupted":
@@ -1006,8 +1052,10 @@ def parse_clipboard_item(raw_text: str, bundle: EE2Bundle | None = None) -> Pars
 
         if (
             not seen_item_level
+            and granted_affinity(first) is None
             and area_level is None
             and category not in ("Jewel", "Abyss Jewel", "Relic")
+            and not match_mod_line(sec[0], domain="explicit", bundle=bundle)
             and not any(
                 ln.startswith(("{", "Grants Skill:"))
                 or any(ln.endswith(sfx) for sfx, _ in SUFFIX_DOMAIN_MARKERS)
@@ -1030,6 +1078,7 @@ def parse_clipboard_item(raw_text: str, bundle: EE2Bundle | None = None) -> Pars
                 probe_hash not in bundle.stat_by_match_str
                 and sec[0] not in bundle.stat_by_match_str
                 and not sec[0].startswith("Grants Skill:")
+                and granted_affinity(first) is None
             ):
                 continue
 
@@ -1157,6 +1206,7 @@ def parse_clipboard_item(raw_text: str, bundle: EE2Bundle | None = None) -> Pars
         mirrored=mirrored,
         veiled_desecrated=veiled_desecrated,
         granted_skills=granted_skills,
+        affinities=affinities,
         mods=mods,
         stale_base_warnings=stale_base_warnings,
         unrecognized_mods=unrecognized_mods,

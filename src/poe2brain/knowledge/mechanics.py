@@ -17,6 +17,20 @@ from pydantic import Field
 from poe2brain.config import POE2_PATCH, get_pob2_dir
 from poe2brain.i18n.resolver import translate_query
 from poe2brain.knowledge.db import GamedataDB
+from poe2brain.knowledge.fts import (
+    FTS_STOPWORDS,
+    SPELLING_SYNONYMS,
+    TOPIC_ABBREVIATIONS,
+    extract_query_tokens,
+    fts_clauses,
+)
+from poe2brain.knowledge.fts import (
+    POSSESSIVE_RE as POSSESSIVE_RE,
+)
+from poe2brain.knowledge.fts import (
+    TOKEN_RE as TOKEN_RE,
+)
+from poe2brain.knowledge.mechanics_overlay import overlay_fact_rows
 from poe2brain.models.common import Poe2Model
 from poe2brain.models.knowledge import (
     MechanicFact,
@@ -25,8 +39,6 @@ from poe2brain.models.knowledge import (
     MechanicVerifyStatus,
 )
 
-POSSESSIVE_RE = re.compile(r"['\u2019]s\b", re.IGNORECASE)
-TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 PLUS_LEVEL_RE = re.compile(r"\+\s*(\d+)")
 STALE_BASE_PREFIX_RE = re.compile(r"^(expert|advanced)\s+(.+)$", re.IGNORECASE)
 ROMAN_SUFFIX_RE = re.compile(r"\s+(I|II|III|IV|V)$")
@@ -41,75 +53,6 @@ POB_UNIQUE_META_PREFIXES: tuple[str, ...] = (
     "LevelReq:",
     "Implicits:",
 )
-
-FTS_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "a",
-        "an",
-        "the",
-        "is",
-        "are",
-        "was",
-        "were",
-        "be",
-        "to",
-        "of",
-        "in",
-        "on",
-        "for",
-        "with",
-        "how",
-        "does",
-        "do",
-        "what",
-        "why",
-        "can",
-        "poe",
-        "poe1",
-        "poe2",
-        "work",
-        "works",
-    }
-)
-
-SPELLING_SYNONYMS: dict[str, str] = {
-    "armor": "armour",
-    "armour": "armor",
-    "defense": "defence",
-    "defence": "defense",
-    "defenses": "defences",
-    "defences": "defenses",
-    "homogenizing": "homogenising",
-    "homogenising": "homogenizing",
-    "homogenize": "homogenise",
-    "homogenise": "homogenize",
-    "crystallization": "crystallisation",
-    "crystallisation": "crystallization",
-    "catalyzing": "catalysing",
-    "catalysing": "catalyzing",
-    "scepter": "sceptre",
-    "sceptre": "scepter",
-    "scepters": "sceptres",
-    "sceptres": "scepters",
-    "jeweler": "jeweller",
-    "jeweller": "jeweler",
-    "jewelers": "jewellers",
-    "jewellers": "jewelers",
-    "color": "colour",
-    "colour": "color",
-}
-
-TOPIC_ABBREVIATIONS: dict[str, str] = {
-    "ci": "Chaos Inoculation",
-    "eb": "Eldritch Battery",
-    "mom": "Mind Over Matter",
-    "aof": "Avatar of Fire",
-    "es": "Energy Shield",
-    "coc": "Cast on Critical meta energy",
-    "6l": "uncut gems jewellers sockets",
-    "6-link": "uncut gems jewellers sockets",
-    "six-link": "uncut gems jewellers sockets",
-}
 
 MECHANIC_HINT_TERMS: frozenset[str] = frozenset(
     {
@@ -629,44 +572,10 @@ def _entity_keyword_rows(db: GamedataDB, entity: MechanicEntity) -> list[sqlite3
     return out
 
 
-def extract_query_tokens(query: str) -> list[str]:
-    normalized = query.replace("\u2019", "'").replace("\u2018", "'")
-    depossessed = POSSESSIVE_RE.sub("", normalized)
-    raw_tokens = TOKEN_RE.findall(depossessed)
-    expanded: list[str] = []
-    for tok in raw_tokens:
-        low = tok.lower()
-        if low in TOPIC_ABBREVIATIONS and len(raw_tokens) <= 3:
-            expanded.extend(TOKEN_RE.findall(TOPIC_ABBREVIATIONS[low]))
-        else:
-            expanded.append(tok)
-    return expanded
-
-
 def sanitize_fts5_query(query: str, *, operator: str = "AND") -> str:
     """Convert arbitrary natural-language text into a safe SQLite FTS5 MATCH expression."""
     op = "OR" if operator.upper() == "OR" else "AND"
-    tokens = extract_query_tokens(query)
-    if not tokens:
-        return ""
-
-    filtered = [t for t in tokens if t.lower() not in FTS_STOPWORDS]
-    active_tokens = filtered if filtered else tokens
-
-    clauses: list[str] = []
-    seen: set[str] = set()
-    for tok in active_tokens:
-        low = tok.lower()
-        if low in seen:
-            continue
-        seen.add(low)
-        alt = SPELLING_SYNONYMS.get(low)
-        if alt and alt != low:
-            seen.add(alt)
-            clauses.append(f'("{low}" OR "{alt}")')
-        else:
-            clauses.append(f'"{low}"')
-
+    clauses = fts_clauses(extract_query_tokens(query), FTS_STOPWORDS, SPELLING_SYNONYMS)
     return f" {op} ".join(clauses)
 
 
@@ -710,6 +619,61 @@ def touches_mechanics(query: str, tokens: list[str]) -> bool:
     return any(t.lower() in MECHANIC_HINT_TERMS for t in tokens)
 
 
+_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _word_tokens(text: str) -> set[str]:
+    return set(_ASCII_WORD_RE.findall(text.lower()))
+
+
+def _inflect_ascii_word(word: str) -> set[str]:
+    out = {word}
+    if not (word.isascii() and word.isalpha()):
+        return out
+    if word.endswith("ies") and len(word) > 4:
+        out.add(word[:-3] + "y")
+    elif word.endswith(("ses", "xes", "zes", "ches", "shes")) and len(word) > 4:
+        out.add(word[:-2])
+        out.add(word[:-1])
+    elif word.endswith("es") and len(word) > 3:
+        out.add(word[:-2])
+        out.add(word[:-1])
+    elif word.endswith("s") and not word.endswith("ss") and len(word) > 3:
+        out.add(word[:-1])
+    else:
+        out.add(word + "s")
+        if word.endswith(("s", "x", "z", "ch", "sh")):
+            out.add(word + "es")
+        elif word.endswith("y") and len(word) > 2 and word[-2] not in "aeiou":
+            out.add(word[:-1] + "ies")
+    return out
+
+
+def _token_variants(tok: str) -> set[str]:
+    """Build exact word + singular/plural + spelling-synonym variants (no blind prefix slicing)."""
+    low = tok.lower()
+    base_forms = _inflect_ascii_word(low)
+    syn_seeds: set[str] = set()
+    for form in base_forms:
+        syn = SPELLING_SYNONYMS.get(form)
+        if syn:
+            syn_seeds.add(syn)
+    alts = set(base_forms)
+    for syn in syn_seeds:
+        alts.update(_inflect_ascii_word(syn))
+    return alts
+
+
+def _group_matches_text(grp: set[str], words: set[str], raw_hay: str) -> bool:
+    for alt in grp:
+        if alt.isascii():
+            if alt in words:
+                return True
+        elif alt in raw_hay:
+            return True
+    return False
+
+
 def explain_mechanic(
     db: GamedataDB,
     topic: str,
@@ -723,55 +687,72 @@ def explain_mechanic(
 
     low_raw = q_raw.lower()
     expanded_topic = TOPIC_ABBREVIATIONS.get(low_raw, q_raw)
-    and_expr = sanitize_fts5_query(expanded_topic, operator="AND")
-    or_expr = sanitize_fts5_query(expanded_topic, operator="OR")
+
+    all_facts = db.query_all("SELECT * FROM mechanics_facts")
+    all_facts = [*all_facts, *overlay_fact_rows(str(r["slug"]) for r in all_facts)]
+    tokens = [
+        t.lower() for t in extract_query_tokens(expanded_topic) if t.lower() not in FTS_STOPWORDS
+    ]
+    if not tokens:
+        return MechanicExplanation(topic=q_raw)
+
+    clauses = fts_clauses(tokens, FTS_STOPWORDS, SPELLING_SYNONYMS)
+    and_expr = " AND ".join(clauses)
+    or_expr = " OR ".join(clauses)
 
     fact_scores: dict[str, float] = {}
     exact_tag_slugs: set[str] = set()
 
-    all_facts = db.query_all("SELECT * FROM mechanics_facts")
-    tokens = [
-        t.lower()
-        for t in extract_query_tokens(expanded_topic)
-        if t.lower() not in FTS_STOPWORDS
-    ]
-    if not tokens:
-        tokens = [t.lower() for t in extract_query_tokens(expanded_topic)]
+    expanded_tokens: list[set[str]] = [_token_variants(tok) for tok in tokens]
+    n_tokens = len(expanded_tokens)
+    required_groups = n_tokens if n_tokens <= 2 else (n_tokens // 2) + 1
 
-    expanded_tokens: list[set[str]] = []
-    for tok in tokens:
-        alts = {tok}
-        if tok in SPELLING_SYNONYMS:
-            alts.add(SPELLING_SYNONYMS[tok])
-        # Simple stem prefix for plurals/verb endings (e.g. "converts" -> "convert")
-        if len(tok) >= 5:
-            alts.add(tok[:5])
-        expanded_tokens.append(alts)
+    fact_by_slug: dict[str, sqlite3.Row | dict] = {}
+    fact_words_by_slug: dict[str, tuple[set[str], str]] = {}
 
     for row in all_facts:
         slug = str(row["slug"])
+        fact_by_slug[slug] = row
         title = str(row["title"]).lower()
         tags = [str(x).lower() for x in json.loads(row["tags_json"])]
         row_keys = set(row.keys())
         prior_0_5 = str(row["prior_rule_0_5"] or "") if "prior_rule_0_5" in row_keys else ""
-        header_hay = f"{slug} {title} {' '.join(tags)}".lower()
-        body_hay = f"{row['poe2_live_rule']} {row['poe1_or_stale_trap']} {prior_0_5}".lower()
+        formula_txt = str(row["formula_expr"] or "") if "formula_expr" in row_keys else ""
+        header_hay = f"{slug.replace('_', ' ')} {slug} {title} {' '.join(tags)}".lower()
+        body_hay = (
+            f"{row['poe2_live_rule']} {row['poe1_or_stale_trap']} {prior_0_5} {formula_txt}"
+        ).lower()
         hay = f"{header_hay} {body_hay}"
+        header_words = _word_tokens(header_hay)
+        all_words = header_words | _word_tokens(body_hay)
+        fact_words_by_slug[slug] = (all_words, hay)
+
         pts = 0.0
-        if slug == low_raw.replace(" ", "_"):
+        exact_slug = slug == low_raw.replace(" ", "_")
+        exact_tag = low_raw in tags
+        exact_title = low_raw in title
+        if exact_slug:
             pts += 70.0
-        if low_raw in tags:
+        if exact_tag:
             pts += 120.0
             exact_tag_slugs.add(slug)
-        elif low_raw in title:
+        elif exact_title:
             pts += 25.0
-        header_groups = sum(1 for grp in expanded_tokens if any(a in header_hay for a in grp))
-        matched_groups = sum(1 for grp in expanded_tokens if any(a in hay for a in grp))
-        if expanded_tokens and header_groups == len(expanded_tokens):
+
+        header_groups = sum(
+            1 for grp in expanded_tokens if _group_matches_text(grp, header_words, header_hay)
+        )
+        matched_groups = sum(
+            1 for grp in expanded_tokens if _group_matches_text(grp, all_words, hay)
+        )
+        if not (exact_slug or exact_tag or exact_title) and matched_groups < required_groups:
+            continue
+
+        if expanded_tokens and header_groups == n_tokens:
             pts += 32.0 + header_groups * 6.0
         elif header_groups > 0:
             pts += header_groups * 14.0
-        if expanded_tokens and matched_groups == len(expanded_tokens):
+        if expanded_tokens and matched_groups == n_tokens:
             pts += 12.0 + matched_groups * 2.0
         elif matched_groups > 0:
             pts += matched_groups * 3.0
@@ -809,7 +790,10 @@ def explain_mechanic(
         for slug, pts in entity_scores.items():
             fact_scores.setdefault(slug, pts)
 
-    for expr, weight in ((and_expr, 18.0), (or_expr, 6.0)):
+    fts_queries: list[tuple[str, float]] = [(and_expr, 18.0)]
+    if n_tokens == 1 or (or_expr and or_expr != and_expr):
+        fts_queries.append((or_expr, 6.0))
+    for expr, weight in fts_queries:
         if not expr or entity is not None:
             continue
         fts_rows = db.query_all(
@@ -824,6 +808,13 @@ def explain_mechanic(
         )
         for r in fts_rows:
             slug = str(r["doc_id"])
+            if slug not in fact_scores and slug in fact_words_by_slug:
+                f_words, f_hay = fact_words_by_slug[slug]
+                f_matched = sum(
+                    1 for grp in expanded_tokens if _group_matches_text(grp, f_words, f_hay)
+                )
+                if f_matched < required_groups:
+                    continue
             add_pts = max(1.0, -float(r["rscore"])) + weight
             fact_scores[slug] = fact_scores.get(slug, 0.0) + add_pts
 
@@ -841,7 +832,6 @@ def explain_mechanic(
             pruned = [s for s in sorted_fact_slugs if fact_scores[s] >= cutoff]
             sorted_fact_slugs = pruned or sorted_fact_slugs[:1]
     ranked_slugs = sorted_fact_slugs[:limit]
-    fact_by_slug = {str(r["slug"]): r for r in all_facts}
 
     facts: list[MechanicFact] = []
     trap_warnings: list[str] = []
@@ -885,7 +875,10 @@ def explain_mechanic(
     for rank, r in enumerate(entity_kw_rows):
         kw_scores.setdefault(str(r["id"]), (45.0 - rank, r))
 
-    for expr, bonus in ((and_expr, 15.0), (or_expr, 4.0)):
+    kw_fts_queries: list[tuple[str, float]] = [(and_expr, 15.0)]
+    if n_tokens == 1 or (or_expr and or_expr != and_expr):
+        kw_fts_queries.append((or_expr, 4.0))
+    for expr, bonus in kw_fts_queries:
         if not expr or len(kw_scores) >= limit or entity is not None:
             continue
         kw_fts = db.query_all(
@@ -896,7 +889,7 @@ def explain_mechanic(
             ORDER BY rscore ASC
             LIMIT ?
             """,
-            (expr, limit),
+            (expr, limit * 2),
         )
         for hit in kw_fts:
             kid = str(hit["doc_id"])
@@ -904,6 +897,13 @@ def explain_mechanic(
                 continue
             krow = db.query_one("SELECT * FROM keywords WHERE id = ?", (kid,))
             if krow is not None:
+                kw_hay = f"{krow['term']} {krow['definition_clean']}".lower()
+                kw_words = _word_tokens(kw_hay)
+                kw_matched = sum(
+                    1 for grp in expanded_tokens if _group_matches_text(grp, kw_words, kw_hay)
+                )
+                if kw_matched < required_groups:
+                    continue
                 kw_scores[kid] = (max(0.5, -float(hit["rscore"])) + bonus, krow)
 
     sorted_kws = sorted(kw_scores.values(), key=lambda x: -x[0])
@@ -2387,9 +2387,7 @@ def verify_mechanics(
                 ),
             )
     else:
-        rows = db.query_all(
-            "SELECT slug, title, category FROM mechanics_facts ORDER BY slug ASC"
-        )
+        rows = db.query_all("SELECT slug, title, category FROM mechanics_facts ORDER BY slug ASC")
         for r in rows:
             target_rows.append((str(r["slug"]), str(r["title"]), str(r["category"])))
         target_rows.append(

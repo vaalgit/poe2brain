@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
+from poe2brain.knowledge.semantics import resistance_elements
 from poe2brain.models.trade import TradeListing
 from poe2brain.trade.ee2_bundle import EE2Bundle, get_default_bundle
 from poe2brain.trade.item_parser import resolve_slot_or_category
@@ -19,11 +20,85 @@ from poe2brain.trade.item_parser import resolve_slot_or_category
 if TYPE_CHECKING:
     from poe2brain.trade.trade2_client import Trade2Client, TradeSearchResponse
 
+_AFFIX_SLOT_IDS = frozenset(
+    {
+        "pseudo.pseudo_number_of_prefix_mods",
+        "pseudo.pseudo_number_of_suffix_mods",
+        "pseudo.pseudo_number_of_empty_prefix_mods",
+        "pseudo.pseudo_number_of_empty_suffix_mods",
+    }
+)
+
 _LIFE = "pseudo.pseudo_total_life"
 _RES = "pseudo.pseudo_total_resistance"
 _MOVE = "explicit.stat_2250533757"
 # Relative shopping preferences, expressed in points per unit. PoB weights take precedence.
-_DEFENCE = {_LIFE: 1, _RES: 2}
+_DEFENCE: dict[str, float] = {_LIFE: 1, _RES: 2}
+_CHEST_DEFAULT: dict[str, float] = {
+    **_DEFENCE,
+    "explicit.stat_53045048": 0.35,  # # to Evasion Rating (Local)
+    "explicit.stat_124859000": 1.2,  # #% increased Evasion Rating (Local)
+    "explicit.stat_3484657501": 0.35,  # # to Armour (Local)
+    "explicit.stat_1062208444": 1.2,  # #% increased Armour (Local)
+    "explicit.stat_4052037485": 0.9,  # # to maximum Energy Shield (Local)
+    "explicit.stat_4015621042": 1.2,  # #% increased Energy Shield
+    "explicit.stat_3981240776": 3.0,  # # to Spirit
+}
+_GLOVES_DEFAULT: dict[str, float] = {
+    **_DEFENCE,
+    "explicit.stat_3032590688": 3.0,  # Adds # to # Physical Damage to Attacks
+    "explicit.stat_1573130764": 2.5,  # Adds # to # Fire damage to Attacks
+    "explicit.stat_4067062424": 2.5,  # Adds # to # Cold damage to Attacks
+    "explicit.stat_1754445556": 2.5,  # Adds # to # Lightning damage to Attacks
+    "explicit.stat_681332047": 5.0,  # #% increased Attack Speed
+}
+_RING_DEFAULT: dict[str, float] = {
+    **_DEFENCE,
+    "explicit.stat_3032590688": 3.0,  # Adds # to # Physical Damage to Attacks
+    "explicit.stat_1573130764": 2.5,  # Adds # to # Fire damage to Attacks
+    "explicit.stat_4067062424": 2.5,  # Adds # to # Cold damage to Attacks
+    "explicit.stat_1754445556": 2.5,  # Adds # to # Lightning damage to Attacks
+    "explicit.stat_681332047": 4.0,  # #% increased Attack Speed
+    "explicit.stat_387439868": 2.0,  # #% increased Elemental Damage with Attacks
+    "explicit.stat_3962278098": 2.0,  # #% increased Fire Damage
+    "explicit.stat_2974417149": 2.0,  # #% increased Spell Damage
+}
+_JEWEL_DEFAULT: dict[str, float] = {
+    "explicit.stat_2843214518": 2.0,  # #% increased Attack Damage
+    "explicit.stat_2974417149": 2.0,  # #% increased Spell Damage
+    "explicit.stat_681332047": 4.0,  # #% increased Attack Speed
+    "explicit.stat_2891184298": 4.0,  # #% increased Cast Speed
+    "explicit.stat_3556824919": 2.0,  # #% increased Critical Damage Bonus
+    "explicit.stat_2106365538": 1.5,  # #% increased Evasion Rating
+    "explicit.stat_2482852589": 1.5,  # #% increased maximum Energy Shield
+    "explicit.stat_2901986750": 2.0,  # #% to all Elemental Resistances
+}
+
+
+def default_slot_stat_weights(category: str | None) -> dict[str, float]:
+    """Return non-build default Trade2 stat weights for an equipment or jewel category."""
+    cat = resolve_slot_or_category(category) if category else None
+    if cat == "armour.quiver":
+        return {
+            "explicit.stat_1202301673": 40,
+            "explicit.stat_681332047": 4,
+            "explicit.stat_3032590688": 3,
+        }
+    if cat == "armour.boots":
+        return {_MOVE: 5, **_DEFENCE}
+    if cat == "armour.chest":
+        return dict(_CHEST_DEFAULT)
+    if cat == "armour.gloves":
+        return dict(_GLOVES_DEFAULT)
+    if cat == "accessory.ring":
+        return dict(_RING_DEFAULT)
+    if cat == "jewel":
+        return dict(_JEWEL_DEFAULT)
+    if cat and cat.startswith(("armour.", "accessory.")):
+        return dict(_DEFENCE)
+    return {}
+
+
 _RANGE = re.compile(r"\((\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)\)")
 _UNIQUE_PRIORITY = (
     "increased Magnitude of Poison",
@@ -70,6 +145,11 @@ def price_filter(query: Mapping[str, Any]) -> dict[str, Any]:
     return query.get("filters", {}).get("trade_filters", {}).get("filters", {}).get("price", {})
 
 
+def has_affix_slots(groups: Sequence[Mapping[str, Any]]) -> bool:
+    """Only ordinary slot counts need the anonymous Trade2 complexity limits."""
+    return any(f["id"] in _AFFIX_SLOT_IDS for group in groups for f in group["filters"])
+
+
 def budget_sort(
     query: dict[str, Any], *, category: str | None = None, bundle: EE2Bundle | None = None
 ) -> dict[str, str]:
@@ -77,6 +157,8 @@ def budget_sort(
     if price_filter(query).get("max") is None:
         return {"price": "asc"}
     groups = query.setdefault("stats", [])
+    if has_affix_slots(groups):
+        return {"price": "asc"}
     for index, group in enumerate(groups):
         if group["type"] == "weight" and group["filters"]:
             return {f"statgroup.{index}": "desc"}
@@ -124,16 +206,8 @@ def budget_sort(
         return {"dps": "desc"}
     elif query.get("name"):
         return {"price": "asc"}
-    elif category == "armour.quiver":
-        weights = {
-            "explicit.stat_1202301673": 40,
-            "explicit.stat_681332047": 4,
-            "explicit.stat_3032590688": 3,
-        }
-    elif category == "armour.boots":
-        weights = {_MOVE: 5, **_DEFENCE}
-    elif category and category.startswith(("armour.", "accessory.")):
-        weights = _DEFENCE
+    elif default_weights := default_slot_stat_weights(category):
+        weights = default_weights
     else:
         return {"price": "asc"}
 
@@ -147,7 +221,7 @@ def budget_sort(
         and "option" not in f["value"]
         and "|" not in f["id"]
     }
-    floor = 1 if roll else 60
+    floor = 1 if roll else (20 if category == "jewel" else 60)
     if requested and not roll:
         weights = requested
     elif not roll:
@@ -170,7 +244,11 @@ def budget_sort(
             floor = 1
     groups[:] = [g for g in groups if g["filters"]]
     if len(groups) >= 3:
-        return {"stat." + next(iter(weights)): "desc"}
+        present = {f["id"] for g in groups for f in g["filters"] if f.get("id")}
+        sort_id = next((tid for tid in weights if tid in present), None)
+        if sort_id is None:
+            return {"price": "asc"}
+        return {"stat." + sort_id: "desc"}
     # For generic gear a single decent roll can qualify. A unique needs only its variable stat.
     groups.insert(
         0,
@@ -346,17 +424,9 @@ def _weighted_score(item: Mapping[str, Any], weights: dict[str, float]) -> float
         for attribute in attributes:
             totals["pseudo.pseudo_total_attributes"] += stat.value
             totals[f"pseudo.pseudo_total_{attribute.lower()}"] += stat.value
-        if stat.ref == "#% to all Elemental Resistances":
-            elements = ["Fire", "Cold", "Lightning"]
+        elements = resistance_elements(stat.ref)
+        if len(elements) == 3:
             totals["pseudo.pseudo_total_all_elemental_resistances"] += stat.value
-        elif re.fullmatch(
-            r"#% to (?:Fire|Cold|Lightning|Chaos)"
-            r"(?: and (?:Fire|Cold|Lightning|Chaos))? Resistances?",
-            stat.ref,
-        ):
-            elements = stat.ref.removeprefix("#% to ").rsplit(" ", 1)[0].split(" and ")
-        else:
-            continue
         for element in elements:
             resistances.add(element)
             totals[_RES] += stat.value

@@ -13,6 +13,7 @@ from poe2brain.crafting.mdp_solver import (
     _DESEC_TARGET as _DESEC_TARGET,
 )
 from poe2brain.crafting.mdp_solver import (
+    FractureState,
     MdpAction,
     PriceBook,
     Whittle,
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 # desec_flag in {0: none, 1: desec_junk_p, 2: desec_junk_s, 3 + i: desecrated atom i},
 # jackpot_idx in {-1: none, 0..J-1: highest-value active jackpot mod on item},
 # crafted_count = Crafted modifiers on the item (capped by `crafted_modifier_limit()`).
-HyperState = tuple[int, int, int, int, int, int, int, bool, int, Whittle, int]
+HyperState = tuple[int, int, int, int, int, int, int, FractureState, int, Whittle, int]
 
 _TERM_ID = 0
 _RESTART_ACTION = -1
@@ -139,6 +140,8 @@ class HypergraphPlanSolution:
             if tr.action_idx < 0:
                 continue
             act = self.actions[tr.action_idx]
+            if act.transfer_branches:
+                continue  # A mark batch and an ordinary Fracturing Orb have different costs.
             if act.lever.name == lever_name and tuple(o.name for o in act.omens) == key_om:
                 self.solver.materialize_transition_outcomes(tr)
                 return self._decompose_q(state_id, tr, met)

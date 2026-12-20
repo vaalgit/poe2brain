@@ -68,8 +68,8 @@ def build_mcpb_manifest(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
             "mcp_profile": {
                 "type": "string",
                 "title": "MCP Tool Profile",
-                "description": "Use 'full' for all tools or 'core' for a compact toolset.",
-                "default": "full",
+                "description": "Core includes poe2_module. Full lists every tool directly.",
+                "default": "core",
                 "required": False,
             }
         },

@@ -119,11 +119,23 @@ return function(ctx)
 		return { ok = true, activeSlot = ctx.activeSlot }
 	end
 
+	methods.select_main_skill = function(params)
+		local entry = ctx.ensureSlot(ctx.normalizeSlotName(params, "slot"), false)
+		ctx.selectImportedSkillGroup(params.group or ctx.build.mainSocketGroup, params.active)
+		ctx.finalizeSlotMutation(entry)
+		return { ok = true }
+	end
+
 	methods.switch_slot = function(params)
 		if not params or not params.slot then
 			error("params.slot is required", 0)
 		end
 		local slotName = ctx.normalizeSlotName(params, "slot")
+		-- Check and restore in a single RPC: another client can select or
+		-- delete a build between a Python list_slots and switch_slot call.
+		if params.ifActive and (ctx.activeSlot ~= params.ifActive or not ctx.slots[slotName]) then
+			return { slot = ctx.activeSlot }
+		end
 		local entry = ctx.ensureSlot(slotName, params.createIfMissing ~= false)
 		return {
 			slot = slotName,
@@ -429,6 +441,10 @@ return function(ctx)
 	methods.mutate_tree = function(params)
 		local slotName = ctx.normalizeSlotName(params, "slot")
 		local res = nil
+		if params and params.addNodeIds and params.removeNodeIds then
+			ctx.ensureSlot(slotName, false)
+			ctx.orderPassives(ctx.build.spec, params.addNodeIds, params.removeNodeIds)
+		end
 		if params and type(params.removeNodeIds) == "table" and #params.removeNodeIds > 0 then
 			res = methods.dealloc_nodes({ slot = slotName, nodeIds = params.removeNodeIds })
 		end
@@ -512,6 +528,11 @@ return function(ctx)
 		return cleaned:match("^%s*(.-)%s*$")
 	end
 
+	local function nodeNeedsMainMode(node)
+		return (node.grantedSkills and #node.grantedSkills > 0)
+			or node.dn == "Giant's Blood" or node.dn == "Instruments of Power" or node.dn == "Lord of the Wilds"
+	end
+
 	local function captureFastCowState(build, opts)
 		local snap = {
 			touchConfig = opts.touchConfig == true,
@@ -535,10 +556,12 @@ return function(ctx)
 		if snap.touchLevel then
 			snap.origLevel = build.characterLevel
 			snap.origAutoMode = build.characterLevelAutoMode
+		end
+		-- PoB auto-levels attribute-limited gems when equipment or passives change.
+		if snap.touchLevel or snap.touchItems or snap.touchTree then
 			snap.origSourceGems = {}
 			for _, grp in ipairs((build.skillsTab and build.skillsTab.socketGroupList) or {}) do
-				local g = grp.gemList and grp.gemList[1]
-				if g and g.fromItem then
+				for _, g in ipairs(grp.gemList or {}) do
 					snap.origSourceGems[#snap.origSourceGems + 1] = {
 						gem = g,
 						level = g.level,
@@ -678,11 +701,13 @@ return function(ctx)
 				end
 			end
 		end
-		-- 4. Restore character level & item-granted sourceGem levels
+		-- 4. Restore character level and gem requirements
 		if snap.touchLevel then
 			build.characterLevel = snap.origLevel
 			build.characterLevelAutoMode = snap.origAutoMode
-			for _, gs in ipairs(snap.origSourceGems or {}) do
+		end
+		if snap.origSourceGems then
+			for _, gs in ipairs(snap.origSourceGems) do
 				gs.gem.level = gs.level
 				gs.gem.reqLevel = gs.reqLevel
 				gs.gem.reqStr = gs.reqStr
@@ -784,7 +809,7 @@ return function(ctx)
 		end
 		if type(allocIds) == "table" and #allocIds > 0 then
 			spec:BuildAllDependsAndPaths()
-			for _, rawId in ipairs(allocIds) do
+			for _, rawId in ipairs(ctx.orderPassives(spec, allocIds)) do
 				local nid = tonumber(rawId)
 				local node = nid and spec.nodes[nid]
 				if not node then
@@ -803,6 +828,27 @@ return function(ctx)
 
 	-- Trials use the same CoW tree and equipment operations as what-if. Only a
 	-- selected step is materialized, always on the caller's disposable slot.
+	-- Mirror the PoB2 Classes/ItemsTab.lua flask tooltip for the trial's modDB.
+	local function measureManaFlask(build, env, stats)
+		local slot = build.itemsTab.slots["Flask 2"]
+		local item = slot and build.itemsTab.items[slot.selItemId]
+		local flask = item and item.flaskData
+		local rate = env.player.output.ManaRecoveryRateMod
+		local db = env.modDB
+		if not (flask and flask.manaBase and rate) or db:Flag(nil, "FlasksDoNotApplyToPlayer") then return end
+		local instant = (flask.instantPerc + db:Sum("BASE", nil, "FlaskInstantRecovery", "ManaFlaskInstantRecovery")) / 100
+		local recovery = flask.manaBase * (1 + db:Sum("INC", nil, "FlaskManaRecovery") / 100)
+			* db:More(nil, "FlaskManaRecovery") * (1 + db:Sum("INC", { actor = "player" }, "FlaskEffect") / 100)
+		local gradual = (1 - instant) * (1 + db:Sum("INC", nil, "FlaskDuration") / 100) * rate
+		stats.ManaPerFlask = ctx.safeNum(recovery * (instant + gradual), dkjson.null)
+		local used = db:Sum("INC", nil, "FlaskChargesUsed", "ManaFlaskChargesUsed")
+		local free = math.min(db:Sum("BASE", nil, "FlaskChanceNotConsumeCharges"), 100)
+		stats.ChargesPerUse = math.floor(flask.chargesUsed * (1 + used / 100)) * (1 - free / 100)
+		local gain = flask.gainInc + db:Sum("INC", nil, "FlaskChargesGained", "ManaFlaskChargesGained")
+		local passive = flask.gainBase + db:Sum("BASE", nil, "FlaskChargesGenerated", "ManaFlaskChargesGenerated")
+		stats.PassiveChargesPerSecond = passive * flask.gainMod * (1 + gain / 100)
+	end
+
 	methods.optimization_trial = function(params)
 		local entry = ctx.ensureSlot(params.slot, false)
 		local build = ctx.build
@@ -813,9 +859,13 @@ return function(ctx)
 		local slots = {}
 		for name in pairs(change.items or {}) do slots[#slots + 1] = name end
 		local snap = captureFastCowState(build, {
-			touchTree = change.added ~= nil, touchItems = #slots > 0, itemSlots = slots,
+			touchConfig = change.enemyIsBoss ~= nil, touchTree = change.added ~= nil, touchItems = #slots > 0, itemSlots = slots,
 		})
 		local function measure()
+			if change.enemyIsBoss then
+				build.configTab.input.enemyIsBoss = change.enemyIsBoss
+				build.configTab:BuildModList()
+			end
 			if change.added then
 				applyNodesInPlace(build, change.removed, change.added)
 			end
@@ -874,6 +924,15 @@ return function(ctx)
 				"MissingFireResist", "MissingColdResist", "MissingLightningResist",
 			}) do
 				stats[key] = ctx.safeNum(out[key], dkjson.null)
+			end
+			if change.enemyIsBoss then
+				if env.mainSocketGroup ~= change.group then return { rejected = "wrong_skill" } end
+				stats.Speed = ctx.safeNum(out.Speed, dkjson.null)
+				measureManaFlask(build, env, stats)
+				stats.SpiritReserved = ctx.safeNum(out.SpiritReserved, dkjson.null)
+				for _, key in ipairs({ "ReqStr", "ReqDex", "ReqInt" }) do
+					if out[key] == nil and out[key .. "String"] == nil then stats[key] = dkjson.null end
+				end
 			end
 			if change.supports then
 				local applied = {}
@@ -980,7 +1039,7 @@ return function(ctx)
 		return result
 	end
 
-	methods.simulate_what_if_fast = function(params)
+	local function simulate(params, baseline)
 		params = params or {}
 		local slotName = ctx.normalizeSlotName(params, "slot")
 		ctx.ensureSlot(slotName, false)
@@ -1071,32 +1130,35 @@ return function(ctx)
 
 		-- Validate tree nodes up front & check for MAIN-only weapon-flag keystones
 		if hasTree then
-			for _, rawId in ipairs(allocNodeIds or {}) do
+			for _, rawId in ipairs(ctx.orderPassives(build.spec, allocNodeIds or {}, deallocNodeIds)) do
 				local nid = tonumber(rawId)
 				local node = nid and build.spec.nodes[nid]
 				if not node then
 					error("Unknown passive nodeId " .. tostring(rawId), 0)
 				end
-				if node.grantedSkills or node.dn == "Giant's Blood" or node.dn == "Instruments of Power" or node.dn == "Lord of the Wilds" then
+				if nodeNeedsMainMode(node) then
 					return { fastCoW = false, fallbackRequired = true, reason = "tree_keystone_requires_main_mode" }
 				end
 			end
 			for _, rawId in ipairs(deallocNodeIds or {}) do
 				local nid = tonumber(rawId)
 				local node = nid and build.spec.nodes[nid]
-				if node and (node.grantedSkills or node.dn == "Giant's Blood" or node.dn == "Instruments of Power" or node.dn == "Lord of the Wilds") then
+				if node and nodeNeedsMainMode(node) then
 					return { fastCoW = false, fallbackRequired = true, reason = "tree_keystone_requires_main_mode" }
 				end
 			end
 		end
 
-		-- Capture clean baseline (from untouched build.calcsTab.mainEnv)
-		local beforeChar = ctx.extractCharacterInfo()
-		local beforeStats = ctx.extractStatsTable()
-		local beforeSkills = ctx.extractSkillsInfo()
-		local beforeTree = ctx.extractTreeInfo()
-		local beforeConfig = ctx.extractConfigInfo()
-		local beforeItems = ctx.extractItemsInfo(false)
+		-- The batch only needs measured stats. Skip repeated inventory/tree exports.
+		local beforeStats = baseline or ctx.extractStatsTable()
+		local beforeChar, beforeSkills, beforeTree, beforeConfig, beforeItems
+		if not baseline then
+			beforeChar = ctx.extractCharacterInfo()
+			beforeSkills = ctx.extractSkillsInfo()
+			beforeTree = ctx.extractTreeInfo()
+			beforeConfig = ctx.extractConfigInfo()
+			beforeItems = ctx.extractItemsInfo(false)
+		end
 
 		local warnings = {}
 		local noOpReasons = {}
@@ -1287,7 +1349,7 @@ return function(ctx)
 				afterStats = beforeStats,
 				skills = beforeSkills,
 				beforeTree = beforeTree,
-				afterTree = beforeTree,
+				afterTree = beforeTree or (#jewelNodeIds > 0 and ctx.extractTreeInfo() or nil),
 				beforeConfig = beforeConfig,
 				afterConfig = beforeConfig,
 				beforeItems = beforeItems,
@@ -1315,6 +1377,10 @@ return function(ctx)
 				pc.applyFn(snap)
 			end
 			afterStats = evalFastCalculatorStats()
+			if baseline then
+				if #jewelNodeIds > 0 then afterTree = ctx.extractTreeInfo() end
+				return
+			end
 			afterChar = ctx.extractCharacterInfo()
 			afterTree = hasTree and ctx.extractTreeInfo() or beforeTree
 			afterConfig = hasConfig and ctx.extractConfigInfo() or beforeConfig
@@ -1372,6 +1438,24 @@ return function(ctx)
 			afterItems = afterItems,
 			pieceResults = pieceResults,
 		}
+	end
+
+	methods.simulate_what_if_fast = simulate
+
+	methods.simulate_variants = function(params)
+		local slot = ctx.normalizeSlotName(params, "slot")
+		ctx.ensureSlot(slot, false)
+		local baseline = ctx.extractStatsTable()
+		local results = {}
+		for i, candidate in ipairs(params.candidates) do
+			candidate.slot = slot
+			local row = simulate(candidate, baseline)
+			results[i] = { stats = row.afterStats, fallback = row.reason,
+				noOp = row.noOp, noOpReasons = row.noOpReasons, warnings = row.warnings,
+				jewelNodeIds = row.jewelNodeIds,
+				allocatedNodeIds = row.afterTree and row.afterTree.allocatedNodeIds }
+		end
+		return { baseline = baseline, results = results }
 	end
 
 	methods.ablate_slots_batch = function(params)
@@ -1468,10 +1552,13 @@ return function(ctx)
 					end
 				end
 
+				if sc.includeDependents then
+					fallbackReason = "tree_needs_dependent_nodes"
+				end
 				if not fallbackReason and #removeNodeIds > 0 then
 					for _, rawId in ipairs(removeNodeIds) do
 						local node = build.spec and build.spec.nodes and build.spec.nodes[tonumber(rawId)]
-						if node and (node.grantedSkills or node.dn == "Giant's Blood" or node.dn == "Instruments of Power" or node.dn == "Lord of the Wilds") then
+						if node and nodeNeedsMainMode(node) then
 							fallbackReason = "tree_keystone_requires_main_mode"
 							break
 						end

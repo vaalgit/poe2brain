@@ -417,7 +417,7 @@ class QuestRewardStatus(Poe2Model):
 class UnmodeledMechanicWarning(Poe2Model):
     code: str
     skill_or_item: str
-    severity: Literal["high", "medium", "info"] = "medium"
+    severity: Literal["critical", "high", "medium", "info"] = "medium"
     reason: str
 
 
@@ -474,6 +474,19 @@ class DefenseLayersBreakdown(Poe2Model):
     recovery: DefenseRecovery
 
 
+class AffinityProgress(Poe2Model):
+    name: str
+    tag: str
+    required_count: int
+    count: int
+    matching_slots: list[str]
+    shortfall: int
+    unlocked: bool
+    active_effects: list[str]
+    conflicts: dict[str, str]
+    unverified_slots: list[str]
+
+
 class DewateredAudit(Poe2Model):
     defense_layers: DefenseLayersBreakdown | None = None
     slot_name: str = "main"
@@ -492,6 +505,9 @@ class DewateredAudit(Poe2Model):
     active_skill_telemetry: ActiveSkillTelemetry | None = None
     buff_provenance: dict[str, list[str]] = Field(default_factory=dict)
     unmodeled_mechanics: list[UnmodeledMechanicWarning] = Field(default_factory=list)
+    affinities: list[AffinityProgress] = Field(default_factory=list)
+    sheet_dps_unreliable: bool = False
+    unmodeled_combo_factors: list[str] = Field(default_factory=list)
     unmodeled_1_0_elements: list[str] = Field(default_factory=list)
     patch_1_0_entity_deltas: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -669,6 +685,20 @@ class SkillGroupDiff(Poe2Model):
     level_after: int | None = None
 
 
+class SwapSafety(Poe2Model):
+    """Current-level refund quote and target requirements for the selected weapon set."""
+
+    refund_now: GoldRespecEstimate | None
+    refund_passive_ids: list[int]
+    refund_ascendancy_ids: list[int]
+    target_weapon_set: int | None
+    spirit_balance: int | None
+    spirit_reserved: int | None
+    attribute_shortfalls: dict[str, int | None]
+    actions: list[str]
+    source: str = "PoB2 TreeTab + Data/Misc.lua + target calculation"
+
+
 class BuildSlotComparison(Poe2Model):
     slot_a: str
     slot_b: str
@@ -700,6 +730,7 @@ class BuildSlotComparison(Poe2Model):
     passive_nodes_added_count: int = 0
     passive_nodes_removed_count: int = 0
     respec_estimate: GoldRespecEstimate
+    swap_safety: SwapSafety
 
 
 class CharacterTimelinePoint(Poe2Model):
@@ -790,6 +821,9 @@ class SlotStatWeights(Poe2Model):
     equipment_slot: str
     objective: str = "balanced"
     equipped_physical_dps: float | None = None
+    equipped_elemental_dps: float | None = None
+    equipped_total_dps: float | None = None
+    main_hit_damage_type: str | None = None
     weights: list[StatWeightEntry] = Field(default_factory=list)
     trade2_weighted_filter: dict[str, Any] = Field(default_factory=dict)
 
@@ -881,6 +915,7 @@ class SupportGemRankingReport(Poe2Model):
     dewatered: bool = False
     max_tier: int | None = None
     include_lineage: bool = True
+    baseline_verified: bool | None = None
     total_valid: int = 0
     candidates: list[SupportGemCandidate] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -930,6 +965,9 @@ class GemEdit(TypedDict):
     level: NotRequired[Annotated[int, Field(ge=1)]]
     quality: NotRequired[Annotated[int, Field(ge=0, le=99)]]
     enabled: NotRequired[bool]
+    set1: NotRequired[bool]
+    set2: NotRequired[bool]
+    set3: NotRequired[bool]
     support: NotRequired[Annotated[str, Field(min_length=1)]]
 
 

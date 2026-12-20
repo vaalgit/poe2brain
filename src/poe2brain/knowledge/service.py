@@ -13,6 +13,7 @@ from poe2brain.config import DEFAULT_LEAGUE
 from poe2brain.i18n import resolve_community_alias
 from poe2brain.i18n.resolver import translate_query
 from poe2brain.knowledge.db import GamedataDB, GamedataHealth
+from poe2brain.knowledge.fts import fts_clauses
 from poe2brain.knowledge.inspectors import (
     AnointLookupResult as AnointLookupResult,
 )
@@ -176,6 +177,7 @@ from poe2brain.knowledge.mechanics import (
 from poe2brain.knowledge.mechanics import (
     verify_mechanics as _verify_mechanics_fn,
 )
+from poe2brain.knowledge.mechanics_overlay import overlay_fact, overlay_fact_rows
 from poe2brain.knowledge.meta import (
     AscendancyInspection,
     AscendancySummary,
@@ -277,6 +279,8 @@ class KnowledgeService:
         query: str,
         category: str | None = None,
         limit: int = 12,
+        *,
+        include_unobtainable: bool = False,
     ) -> list[KnowledgeRecord]:
         if limit <= 0:
             return []
@@ -317,9 +321,10 @@ class KnowledgeService:
             re.search(r"[\u3400-\u9fff]", q_raw) or re.search(r"[\u3400-\u9fff]", orig_query)
         )
         tokens = extract_query_tokens(q_raw)
-        and_expr = sanitize_fts5_query(q_raw, operator="AND")
-        or_expr = sanitize_fts5_query(q_raw, operator="OR")
-        if not and_expr and not or_expr and not has_cjk:
+        clauses = fts_clauses(tokens, FTS_STOPWORDS, SPELLING_SYNONYMS)
+        and_expr = " AND ".join(clauses)
+        or_expr = " OR ".join(clauses)
+        if not clauses and not has_cjk:
             return []
 
         mech_query = self._touches_mechanics(q_raw, tokens)
@@ -350,23 +355,20 @@ class KnowledgeService:
             if subcat_filter:
                 where_parts.append("lower(category) = ?")
                 base_params.append(subcat_filter)
-            where_sql = " AND ".join(where_parts)
+            sql = f"""
+                SELECT doc_type, doc_id, title, category,
+                       bm25(knowledge_fts, 0.0, 0.0, 10.0, 2.5, 1.0) AS rank_score
+                FROM knowledge_fts
+                WHERE {" AND ".join(where_parts)}
+                ORDER BY rank_score ASC
+                LIMIT ?
+            """
             fetch_cap = max(limit * 4, 32)
 
-            if and_expr:
-                rows_and = self.db.query_all(
-                    f"""
-                    SELECT doc_type, doc_id, title, category,
-                           bm25(knowledge_fts, 0.0, 0.0, 10.0, 2.5, 1.0) AS rank_score
-                    FROM knowledge_fts
-                    WHERE {where_sql}
-                    ORDER BY rank_score ASC
-                    LIMIT ?
-                    """,
-                    [and_expr, *base_params, fetch_cap],
-                )
-                for row in rows_and:
-                    pts = max(0.5, -float(row["rank_score"])) + 12.0
+            def _fts_hits(expr: str, *, exact: bool) -> None:
+                for row in self.db.query_all(sql, [expr, *base_params, fetch_cap]):
+                    rank = -float(row["rank_score"])
+                    pts = max(0.5, rank) + 12.0 if exact else max(0.2, rank * 0.65)
                     _record_hit(
                         str(row["doc_type"]),
                         str(row["doc_id"]),
@@ -375,62 +377,57 @@ class KnowledgeService:
                         pts,
                     )
 
-            if or_expr and or_expr != and_expr and (len(scored) < limit or len(tokens) >= 2):
-                rows_or = self.db.query_all(
-                    f"""
-                    SELECT doc_type, doc_id, title, category,
-                           bm25(knowledge_fts, 0.0, 0.0, 10.0, 2.5, 1.0) AS rank_score
-                    FROM knowledge_fts
-                    WHERE {where_sql}
-                    ORDER BY rank_score ASC
-                    LIMIT ?
-                    """,
-                    [or_expr, *base_params, fetch_cap],
-                )
-                for row in rows_or:
-                    pts = max(0.2, -float(row["rank_score"]) * 0.65)
-                    _record_hit(
-                        str(row["doc_type"]),
-                        str(row["doc_id"]),
-                        str(row["title"]),
-                        str(row["category"]),
-                        pts,
-                    )
+            if and_expr:
+                _fts_hits(and_expr, exact=True)
+            if (
+                or_expr
+                and or_expr != and_expr
+                and doc_type_filter not in ("passive_node", "passive")
+                and (len(scored) < limit or len(tokens) >= 2)
+            ):
+                _fts_hits(or_expr, exact=False)
 
         if contains_cjk(orig_query):
-            cjk_q = orig_query
-            if len(cjk_q) >= 3:
-                tri_safe = cjk_q.replace('"', "")
-                tri_rows = self.db.query_all(
-                    """
-                    SELECT doc_type, doc_id, title, category
-                    FROM knowledge_cjk_fts
-                    WHERE knowledge_cjk_fts MATCH ?
-                    LIMIT ?
-                    """,
-                    (f'"{tri_safe}"', max(limit * 2, 16)),
-                )
-                for tr in tri_rows:
-                    _record_hit(
-                        str(tr["doc_type"]),
-                        str(tr["doc_id"]),
-                        str(tr["title"]),
-                        str(tr["category"]),
-                        32.0,
+            from poe2brain.i18n.resolver import _convert_chinese_script
+
+            cjk_variants: list[str] = [orig_query]
+            for direction in ("t2s", "s2t"):
+                conv = _convert_chinese_script(orig_query, direction)
+                if conv and conv not in cjk_variants:
+                    cjk_variants.append(conv)
+            for cjk_q in cjk_variants:
+                if len(cjk_q) >= 3:
+                    tri_safe = cjk_q.replace('"', "")
+                    tri_rows = self.db.query_all(
+                        """
+                        SELECT doc_type, doc_id, title, category
+                        FROM knowledge_cjk_fts
+                        WHERE knowledge_cjk_fts MATCH ?
+                        LIMIT ?
+                        """,
+                        (f'"{tri_safe}"', max(limit * 2, 16)),
                     )
-            if doc_type_filter in (None, "passive") and len(cjk_q) >= 2:
-                p_rows = self.db.query_all(
-                    """
-                    SELECT DISTINCT en_name
-                    FROM entity_names
-                    WHERE category = 'passive' AND (zh_name = ? OR zh_name LIKE ?)
-                    LIMIT 12
-                    """,
-                    (cjk_q, f"%{cjk_q}%"),
-                )
-                for pr in p_rows:
-                    en_name = str(pr["en_name"])
-                    _record_hit("passive", en_name, en_name, "passive", 34.0)
+                    for tr in tri_rows:
+                        _record_hit(
+                            str(tr["doc_type"]),
+                            str(tr["doc_id"]),
+                            str(tr["title"]),
+                            str(tr["category"]),
+                            32.0,
+                        )
+                if doc_type_filter in (None, "passive") and len(cjk_q) >= 2:
+                    p_rows = self.db.query_all(
+                        """
+                        SELECT DISTINCT en_name
+                        FROM entity_names
+                        WHERE category = 'passive' AND (zh_name = ? OR zh_name LIKE ?)
+                        LIMIT 12
+                        """,
+                        (cjk_q, f"%{cjk_q}%"),
+                    )
+                    for pr in p_rows:
+                        en_name = str(pr["en_name"])
+                        _record_hit("passive", en_name, en_name, "passive", 34.0)
 
         name_prefix = q_norm.translate(_PREFIX_GLOB) + "*"
         if doc_type_filter in (None, "passive") and len(q_norm) >= 3:
@@ -465,14 +462,15 @@ class KnowledgeService:
                 ),
                 (
                     "keyword",
-                    "SELECT id, term AS title, category FROM keywords "
-                    "WHERE term LIKE ? LIMIT 12",
+                    "SELECT id, term AS title, category FROM keywords WHERE term LIKE ? LIMIT 12",
                     (like_prefix,),
                 ),
                 (
                     "gem",
                     "SELECT id, name AS title, gem_kind AS category FROM gems "
-                    "WHERE is_live_poe2 = 1 AND name LIKE ? LIMIT 12",
+                    "WHERE "
+                    + ("" if include_unobtainable else "is_live_poe2 = 1 AND ")
+                    + "name LIKE ? LIMIT 12",
                     (like_prefix,),
                 ),
                 (
@@ -541,6 +539,54 @@ class KnowledgeService:
                     existing = scored.get(key)
                     base_pts = existing[0] if existing else 8.0
                     _record_hit(dtype, str(r["id"]), t_str, str(r["category"]), base_pts + bonus)
+            if doc_type_filter in (None, "mechanic_fact"):
+                # Supplemental facts not yet in SQLite; database rows stay authoritative.
+                db_slugs = (
+                    str(r["slug"]) for r in self.db.query_all("SELECT slug FROM mechanics_facts")
+                )
+                for fact in overlay_fact_rows(db_slugs):
+                    slug, title = str(fact["slug"]), str(fact["title"])
+                    tags = [str(t).lower() for t in json.loads(str(fact["tags_json"]))]
+                    if q_norm in (slug, slug.replace("_", " ")) or q_norm in tags:
+                        bonus = 45.0
+                    elif q_norm in title.lower() or any(q_norm in t for t in tags):
+                        bonus = 26.0
+                    else:
+                        continue
+                    _record_hit("mechanic_fact", slug, title, str(fact["category"]), 8.0 + bonus)
+
+            if include_unobtainable and doc_type_filter in (None, "gem"):
+                gem_probes = self._gem_literal_probes(q_raw)
+                for probe in gem_probes:
+                    for r in self.db.query_all(
+                        """
+                        SELECT id, name AS title, gem_kind AS category
+                        FROM gems
+                        WHERE is_live_poe2 = 0
+                          AND lower(name) NOT IN (
+                              SELECT lower(name) FROM gems WHERE is_live_poe2 = 1
+                          )
+                          AND (
+                              lower(name) LIKE ?
+                              OR replace(replace(lower(name), '''s ', ' '), ''' ', ' ') LIKE ?
+                          )
+                        LIMIT 12
+                        """,
+                        (f"%{probe}%", f"%{probe}%"),
+                    ):
+                        t_str = str(r["title"])
+                        t_lit = t_str.replace("\u2019", "'").lower()
+                        t_low = POSSESSIVE_RE.sub("", t_lit)
+                        bonus = (
+                            45.0
+                            if (t_lit == probe or t_low == probe)
+                            else (
+                                26.0
+                                if (t_lit.startswith(probe) or t_low.startswith(probe))
+                                else 15.0
+                            )
+                        )
+                        _record_hit("gem", str(r["id"]), t_str, str(r["category"]), 8.0 + bonus)
 
         if doc_type_filter in (None, "runeforge_recipe"):
             rf_noise = {"alloy", "remnant", "recipe"}
@@ -691,8 +737,7 @@ class KnowledgeService:
                     exact_new = d_name_low == q_norm or orig_query.lower() in d_aliases_low
                     exact_old = d_old_low == q_norm
                     if exact_new and (
-                        delta.pob2_0_5_status == "missing_in_0_5"
-                        or delta.change_type == "renamed"
+                        delta.pob2_0_5_status == "missing_in_0_5" or delta.change_type == "renamed"
                     ):
                         pts_d = 52.0
                     elif exact_new or exact_old:
@@ -727,7 +772,12 @@ class KnowledgeService:
         records: list[KnowledgeRecord] = []
         seen_passive_node_titles: set[str] = set()
         for pts, dtype, did in final_candidates:
-            rec = self._hydrate_record(dtype, did, round(pts, 3))
+            rec = self._hydrate_record(
+                dtype,
+                did,
+                round(pts, 3),
+                include_unobtainable=include_unobtainable,
+            )
             if rec is None:
                 continue
             t_low = rec.title.lower()
@@ -746,6 +796,81 @@ class KnowledgeService:
                 break
 
         return records
+
+    @staticmethod
+    def _gem_literal_probes(q_raw: str) -> tuple[str, ...]:
+        """Build literal & depossessed gem probes without trailing 'Support' suffix."""
+        literal = q_raw.replace("\u2019", "'").strip().lower()
+        lit_stripped = re.sub(r"\s+support$", "", literal, flags=re.IGNORECASE).strip()
+        depossessed = POSSESSIVE_RE.sub("", lit_stripped).strip()
+        probes: list[str] = []
+        for cand in (lit_stripped, depossessed):
+            if len(cand) >= 2 and cand not in probes:
+                probes.append(cand)
+        return tuple(probes)
+
+    def find_filtered_unobtainable_gems(
+        self,
+        query: str,
+        *,
+        category: str | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return matching 1.0-removed / unobtainable gems filtered out of default search."""
+        doc_type_filter, subcat_filter = self._resolve_category_filter(category)
+        if doc_type_filter not in (None, "gem"):
+            return []
+        orig_query = query.strip()
+        if not orig_query:
+            return []
+        q_raw = translate_query(self.db, orig_query, "gem").strip()
+        probes = self._gem_literal_probes(q_raw)
+        if not probes:
+            return []
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for probe in probes:
+            rows = self.db.query_all(
+                """
+                SELECT id, name, gem_kind, support_tier
+                FROM gems
+                WHERE is_live_poe2 = 0
+                  AND lower(name) NOT IN (SELECT lower(name) FROM gems WHERE is_live_poe2 = 1)
+                  AND (
+                      lower(name) = ?
+                      OR lower(name) LIKE ?
+                      OR replace(replace(lower(name), '''s ', ' '), ''' ', ' ') LIKE ?
+                  )
+                ORDER BY CASE
+                    WHEN lower(name) = ? THEN 0
+                    WHEN lower(name) LIKE ? THEN 1
+                    ELSE 2
+                END,
+                length(name), name
+                LIMIT ?
+                """,
+                (probe, f"%{probe}%", f"%{probe}%", probe, f"{probe}%", limit * 2),
+            )
+            for r in rows:
+                nm = str(r["name"])
+                if subcat_filter and str(r["gem_kind"]).lower() != subcat_filter:
+                    continue
+                key = nm.casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(
+                    {
+                        "id": str(r["id"]),
+                        "name": nm,
+                        "gem_kind": str(r["gem_kind"]),
+                        "obtainable": False,
+                        "reason": "[1.0已移除/不可获取]",
+                    }
+                )
+                if len(out) >= limit:
+                    return out
+        return out
 
     def _lookup_locales(self, en_name: str, categories: tuple[str, ...]) -> dict[str, str]:
         placeholders = ",".join("?" for _ in categories)
@@ -806,6 +931,7 @@ class KnowledgeService:
         if delta is not None:
             rec.metadata["patch_1_0_delta"] = {
                 "id": delta.id,
+                "patch": delta.patch,
                 "change_type": delta.change_type,
                 "renamed_from": delta.renamed_from,
                 "summary": delta.summary,
@@ -818,6 +944,8 @@ class KnowledgeService:
         doc_type: str,
         doc_id: str,
         score: float | None,
+        *,
+        include_unobtainable: bool = False,
     ) -> KnowledgeRecord | None:
         if doc_type == "passive_node":
             row = self.db.query_one("SELECT * FROM passive_nodes WHERE node_id = ?", (doc_id,))
@@ -881,7 +1009,9 @@ class KnowledgeService:
             )
 
         if doc_type == "mechanic_fact":
-            row = self.db.query_one("SELECT * FROM mechanics_facts WHERE slug = ?", (doc_id,))
+            row = self.db.query_one(
+                "SELECT * FROM mechanics_facts WHERE slug = ?", (doc_id,)
+            ) or overlay_fact(doc_id)
             if row is None:
                 return None
             formula = f" | Formula: {row['formula_expr']}" if row["formula_expr"] else ""
@@ -937,12 +1067,15 @@ class KnowledgeService:
             row = self.db.query_one("SELECT * FROM gems WHERE id = ?", (doc_id,))
             if row is None:
                 return None
+            is_live = bool(row["is_live_poe2"])
+            if not is_live and not include_unobtainable:
+                return None
             # merge_gem_rows uses this same index for tags and recommendations.
             path = self.db.db_path
-            by_name, *_ = _gem_index(path, path.stat().st_mtime_ns)
+            by_name, *_ = _gem_index(path, path.stat().st_mtime_ns).live
             name = row["name"]
             siblings = [r for r in by_name.get(name.casefold(), ()) if r["name"] == name]
-            merged = self._merge_gem_rows(siblings or [row])
+            merged = self._merge_gem_rows(siblings or [row], obtainable=is_live)
             copy_note = (
                 "max 1/char (Lineage)"
                 if merged.max_copies_per_char == 1
@@ -953,18 +1086,18 @@ class KnowledgeService:
             tier_note = (
                 f", Tier {merged.support_tier}"
                 if merged.support_tier
-                else (
-                    f", Uncut Tier {merged.uncut_gem_tier}"
-                    if merged.uncut_gem_tier
-                    else ""
-                )
+                else (f", Uncut Tier {merged.uncut_gem_tier}" if merged.uncut_gem_tier else "")
             )
             tags_str = ", ".join(merged.tags[:6])
+            unobt_prefix = "" if is_live else "[1.0已移除/不可获取] "
             return KnowledgeRecord(
                 id=merged.id,
                 kind="gem",
                 title=merged.name,
-                summary=f"{merged.gem_kind}{tier_note} ({copy_note}) | tags: {tags_str or 'none'}",
+                summary=(
+                    f"{unobt_prefix}{merged.gem_kind}{tier_note} ({copy_note}) | "
+                    f"tags: {tags_str or 'none'}"
+                ),
                 category=merged.gem_kind,
                 score=score,
                 metadata={
@@ -973,6 +1106,7 @@ class KnowledgeService:
                     "uncut_gem_tier": merged.uncut_gem_tier,
                     "required_level": merged.required_level,
                     "max_copies_per_char": merged.max_copies_per_char,
+                    "obtainable": is_live,
                 },
             )
 
@@ -1008,14 +1142,12 @@ class KnowledgeService:
                 return None
             imps = json.loads(row["implicits_json"])
             imp_str = f" | implicit: {'; '.join(imps)}" if imps else ""
+            slug_part = f", slug={row['poe2db_slug']}" if row["poe2db_slug"] else ""
             return KnowledgeRecord(
                 id=str(row["id"]),
                 kind="base_item",
                 title=str(row["name"]),
-                summary=(
-                    f"{row['item_class']} (drop lvl {row['drop_level']}, "
-                    f"slug={row['poe2db_slug']}){imp_str}"
-                ),
+                summary=(f"{row['item_class']} (drop lvl {row['drop_level']}{slug_part}){imp_str}"),
                 category=str(row["item_class"]),
                 score=score,
                 metadata={
@@ -1233,16 +1365,17 @@ class KnowledgeService:
             delta = lookup_1_0_delta_by_id(doc_id, db=self.db)
             if delta is None:
                 return None
-            rename_part = f" (renamed from {delta.renamed_from})" if delta.renamed_from else ""
-            summary = _truncate_text(
-                f"[1.0.0 {delta.change_type.upper()}{rename_part}] {delta.summary}",
-                320,
-            )
+            summary = delta.summary
+            # Mid-league summaries already identify the revision. The original change
+            # type (e.g. added at launch) does not describe the subsequent fix.
+            if not summary.startswith(f"{delta.patch}:"):
+                rename_part = f" (renamed from {delta.renamed_from})" if delta.renamed_from else ""
+                summary = f"[{delta.patch} {delta.change_type.upper()}{rename_part}] {summary}"
             return KnowledgeRecord(
                 id=delta.id,
                 kind="patch_delta",
                 title=delta.name,
-                summary=summary,
+                summary=_truncate_text(summary, 320),
                 category=delta.entity_type,
                 patch=delta.patch,
                 score=score,
@@ -1325,8 +1458,9 @@ class KnowledgeService:
         rows: list[sqlite3.Row],
         *,
         resolved_from: str | None = None,
+        obtainable: bool = True,
     ) -> GemInspection:
-        return _merge_gem_rows_fn(self.db, rows, resolved_from=resolved_from)
+        return _merge_gem_rows_fn(self.db, rows, resolved_from=resolved_from, obtainable=obtainable)
 
     def inspect_gem(
         self,
@@ -1334,8 +1468,15 @@ class KnowledgeService:
         *,
         levels: Sequence[int] | None = None,
         quality: int = 20,
+        include_unobtainable: bool = False,
     ) -> GemInspection:
-        return _inspect_gem_fn(self.db, name_or_id, levels=levels, quality=quality)
+        return _inspect_gem_fn(
+            self.db,
+            name_or_id,
+            levels=levels,
+            quality=quality,
+            include_unobtainable=include_unobtainable,
+        )
 
     def inspect_base_item(self, name_or_slug: str, ilvl: int = 82) -> BaseItemInspection:
         return _inspect_base_item_fn(self.db, name_or_slug, ilvl=ilvl)
@@ -1375,8 +1516,9 @@ class KnowledgeService:
         *,
         act: int | None = None,
         kind: str = "all",
+        lang: str | None = None,
     ) -> QuestChecklistReport:
-        return _inspect_quests_fn(self.db, act=act, kind=kind)
+        return _inspect_quests_fn(self.db, act=act, kind=kind, lang=lang)
 
     def inspect_milestones(self, *, stage: str = "all") -> MilestoneReport:
         return _inspect_milestones_fn(stage=stage)
@@ -1389,3 +1531,93 @@ class KnowledgeService:
 
     def search_runeforge(self, query: str, limit: int = 12) -> list[RuneforgeRecipeSummary]:
         return _search_runeforge_fn(self.db, query, limit=limit)
+
+    def search_passive_tree(
+        self,
+        query: str,
+        *,
+        node_type: str | None = None,
+        ascendancy: str | None = None,
+        include_small: bool = True,
+        limit: int = 20,
+    ) -> Any:
+        from poe2brain.knowledge.passive_search import search_passive_tree_offline
+
+        return search_passive_tree_offline(
+            self.db,
+            query,
+            node_type=node_type,
+            ascendancy=ascendancy,
+            include_small=include_small,
+            limit=limit,
+        )
+
+    def match_supports_for_skill(
+        self,
+        skill_query: str,
+        *,
+        part: int | None = None,
+        only_part: int | None = None,
+        exclude_part: int | None = None,
+        with_supports: Sequence[str] | None = None,
+        tier: int | None = None,
+        max_tier: int | None = None,
+        include_lineage: bool = True,
+        include_unobtainable: bool = False,
+        limit: int | None = None,
+    ) -> Any:
+        from poe2brain.knowledge.support_matcher import match_supports_for_skill
+
+        return match_supports_for_skill(
+            self.db,
+            skill_query,
+            part=part,
+            only_part=only_part,
+            exclude_part=exclude_part,
+            with_supports=with_supports,
+            tier=tier,
+            max_tier=max_tier,
+            include_lineage=include_lineage,
+            include_unobtainable=include_unobtainable,
+            limit=limit,
+        )
+
+    def match_skills_for_support(
+        self,
+        support_query: str,
+        *,
+        include_unobtainable: bool = False,
+        limit: int | None = None,
+    ) -> Any:
+        from poe2brain.knowledge.support_matcher import match_skills_for_support
+
+        return match_skills_for_support(
+            self.db,
+            support_query,
+            include_unobtainable=include_unobtainable,
+            limit=limit,
+        )
+
+    def scan_sleepers(
+        self,
+        *,
+        category: str = "all",
+        limit: int = 10,
+    ) -> Any:
+        from poe2brain.knowledge.sleeper_scanner import (
+            SleeperScanCategory,
+            scan_mechanical_sleepers,
+        )
+
+        norm_cat = category.strip().lower()
+        valid_cats: set[str] = {"all", "skills", "combos", "uniques"}
+        if norm_cat not in valid_cats:
+            raise ValueError(
+                f"Invalid sleeper category {category!r}; expected all, skills, combos, or uniques."
+            )
+        typed_cat: SleeperScanCategory = norm_cat  # type: ignore[assignment]
+        return scan_mechanical_sleepers(
+            db_path=self.db.ensure_db(),
+            category=typed_cat,
+            limit=limit,
+        )

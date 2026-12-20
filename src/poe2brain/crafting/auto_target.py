@@ -714,6 +714,7 @@ def derive_auto_craft_targets(
     planner: CraftingPlanner | None = None,
     currency_prices_ex: dict[str, float] | None = None,
     n_sims: int = 1000,
+    exploit_mode: bool = False,
 ) -> AutoCraftPlanReport:
     """Derive verified SQLite craft targets from PoB2 stat weights and solve the MDP plan."""
     eff_max_targets = max(1, int(max_targets))
@@ -958,6 +959,7 @@ def derive_auto_craft_targets(
             base=base.name,
             ilvl=ilvl,
             target_mods=selected_specs,
+            exploit_mode=exploit_mode,
             currency_prices_ex=prices,
             league=league,
             n_sims=n_sims,

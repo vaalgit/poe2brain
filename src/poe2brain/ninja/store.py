@@ -585,9 +585,10 @@ class BuildStore:
     ) -> BuildIndexSyncReport:
         """Synchronize remote build index slices via ETag conditional GET into SQLite."""
         now_ts = now_fn()
-        last_checked_raw = self.get_meta("last_checked_at")
+        scope = f"slice:{league_slug}:{mode}"
+        last_checked_raw = self.get_meta(f"{scope}:checked_at")
         cached_updated = self.get_meta("manifest_updated_at")
-        cached_etag = self.get_meta("manifest_etag")
+        cached_etag = self.get_meta(f"{scope}:etag")
         existing_total = self.count_builds(league_slug=league_slug, mode=mode)
 
         if (
@@ -627,7 +628,7 @@ class BuildStore:
                     cand_url, headers=headers, follow_redirects=True
                 )
                 if cand_resp.status_code == 304:
-                    self.set_meta("last_checked_at", str(now_ts))
+                    self.set_meta(f"{scope}:checked_at", str(now_ts))
                     return BuildIndexSyncReport(
                         status="not_modified",
                         manifest_url=manifest_url,
@@ -675,13 +676,31 @@ class BuildStore:
         for sl in slices:
             if not isinstance(sl, Mapping):
                 continue
-            sl_league = str(sl.get("league_slug") or "")
+            family = sl.get("league_slug") or sl.get("league")
+            if not family:
+                continue
+            sl_league = normalize_league_slug(str(family))
             sl_mode = str(sl.get("mode") or "sc_trade")
             if league_slug and sl_league and sl_league != league_slug:
                 continue
             if mode and sl_mode != mode:
                 continue
-            selected.append(sl)
+            selected.append({**sl, "league_slug": sl_league})
+
+        if not selected:
+            return BuildIndexSyncReport(
+                status="unavailable",
+                manifest_url=manifest_url,
+                store_path=str(self.db_path),
+                league=league_slug,
+                mode=mode,
+                index_updated_at=manifest_updated,
+                total_store_builds=self.count_builds(),
+                notes=[
+                    f"No published build-index slice for {league_slug}/{mode}. "
+                    "Ladder counts do not include PoB exports. Local builds retained."
+                ],
+            )
 
         synced_count = 0
         for sl in selected:
@@ -756,10 +775,10 @@ class BuildStore:
             if sl.get("updated_at"):
                 self.set_meta(f"slice:{sl_league}:{sl_mode}:updated_at", str(sl["updated_at"]))
 
-        self.set_meta("last_checked_at", str(now_ts))
+        self.set_meta(f"{scope}:checked_at", str(now_ts))
         self.set_meta("manifest_updated_at", manifest_updated)
         if new_etag:
-            self.set_meta("manifest_etag", new_etag)
+            self.set_meta(f"{scope}:etag", new_etag)
 
         return BuildIndexSyncReport(
             status="updated",

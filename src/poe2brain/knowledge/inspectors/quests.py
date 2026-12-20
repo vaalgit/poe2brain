@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import re
 
-from poe2brain.config import POE2_PATCH
+from poe2brain.config import POE2_PATCH, get_preferred_language, normalize_language_code
 from poe2brain.knowledge.db import GamedataDB
 from poe2brain.models.knowledge import (
     MilestoneCheckpoint,
@@ -42,8 +42,9 @@ def inspect_quests(
     *,
     act: int | None = None,
     kind: str = "all",
+    lang: str | None = None,
 ) -> QuestChecklistReport:
-    """Return all 29 permanent PoE2 campaign quest rewards with Act and kind filters."""
+    """Return all permanent PoE2 campaign quest rewards with Act and kind filters."""
     kind_norm = (kind or "all").strip().lower()
     valid_kinds = ("all", "spirit", "resist", "skill", "choice")
     if kind_norm not in valid_kinds:
@@ -56,6 +57,18 @@ def inspect_quests(
         SELECT * FROM quest_rewards
         ORDER BY act ASC, area_level ASC, quest_key ASC
         """
+    )
+
+    locale = normalize_language_code(lang) if lang else get_preferred_language()
+    labels = (
+        dict(
+            db.query_all(
+                "SELECT en_name, zh_name FROM entity_names WHERE category = 'quest' AND locale = ?",
+                (locale,),
+            )
+        )
+        if locale in ("zh-CN", "zh-TW")
+        else {}
     )
 
     total_spirit = 0
@@ -94,11 +107,11 @@ def inspect_quests(
                 quest_key=str(r["quest_key"]),
                 act=r_act,
                 act_label=str(r["act_label"]),
-                area=str(r["area"]),
+                area=labels.get(r["area"], r["area"]),
                 area_level=int(r["area_level"]),
                 source=str(r["source"]),
                 reward_kind=r_kind,
-                stat_text=st_txt,
+                stat_text=labels.get(st_txt, st_txt),
                 options=opts,
                 quest_points=qp,
                 categories=cats,

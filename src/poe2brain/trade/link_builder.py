@@ -4,34 +4,40 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import cache
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from pydantic import Field
 
 from poe2brain.config import (
+    BUNDLED_DATA_DIR,
     CN_MARKET_URL,
     DEFAULT_LEAGUE,
     GGG_TRADE2_WEB_BASE_URL,
     GameRealm,
     get_game_realm,
-    normalize_league_name,
+    trade_league,
 )
+from poe2brain.http import TRADE_SEARCH_INTERVAL, TradeRateLimited
 from poe2brain.models.common import Poe2Model
-from poe2brain.models.trade import ListingRanking, PriceDistribution
+from poe2brain.models.trade import ListingRanking, PriceDistribution, TradeListing
+from poe2brain.trade.clipboard import ITEM_CLASS_TO_CATEGORY
 from poe2brain.trade.ee2_bundle import EE2Bundle, get_default_bundle
-from poe2brain.trade.item_parser import resolve_slot_or_category
+from poe2brain.trade.item_parser import SLOT_ALIASES_TO_TRADE, resolve_slot_or_category
 from poe2brain.trade.ranking import (
     budget_sort,
     can_score_publicly,
     eligible,
+    has_affix_slots,
     rank_listings,
     search_budget,
 )
@@ -41,6 +47,7 @@ from poe2brain.trade.stat_matcher import (
     NaturalStatCandidate,
     match_mod_line,
     resolve_natural_stat,
+    split_trade_stat_id,
     validate_trade_budget,
 )
 from poe2brain.trade.trade2_client import (
@@ -48,6 +55,7 @@ from poe2brain.trade.trade2_client import (
     Trade2Client,
     build_trade_url,
     summarize_price_check,
+    with_trade_status,
 )
 
 GGG_TRADE2_EXCHANGE_WEB_BASE_URL: str = "https://www.pathofexile.com/trade2/exchange/poe2"
@@ -91,12 +99,19 @@ SORT_PRESETS: dict[str, dict[str, str]] = {
 }
 
 _COMMON_EXCHANGE_SLUGS: dict[str, str] = {
+    "e": "exalted",
     "ex": "exalted",
     "exalt": "exalted",
     "exalted": "exalted",
     "exalted orb": "exalted",
+    "增幅石": "aug",
+    "蜕变石": "transmute",
+    "点金石": "alch",
+    "富豪石": "regal",
+    "崇高石或神圣石": "exalted_divine",
     "崇高": "exalted",
     "崇高石": "exalted",
+    "d": "divine",
     "div": "divine",
     "divine": "divine",
     "divine orb": "divine",
@@ -129,15 +144,15 @@ _COMMON_EXCHANGE_SLUGS: dict[str, str] = {
     "orb of transmutation": "transmute",
     "wisdom": "wisdom",
     "scroll of wisdom": "wisdom",
-    "artificer": "artificers-orb",
-    "artificer's orb": "artificers-orb",
-    "gcp": "gemcutters-prism",
-    "gemcutter's prism": "gemcutters-prism",
-    "bauble": "glassblowers-bauble",
-    "glassblower's bauble": "glassblowers-bauble",
-    "scrap": "armourers-scrap",
-    "whetstone": "blacksmiths-whetstone",
-    "etcher": "arcanists-etcher",
+    "artificer": "artificers",
+    "artificer's orb": "artificers",
+    "gcp": "gcp",
+    "gemcutter's prism": "gcp",
+    "bauble": "bauble",
+    "glassblower's bauble": "bauble",
+    "scrap": "scrap",
+    "whetstone": "whetstone",
+    "etcher": "etcher",
     "fracturing orb": "fracturing-orb",
     "breachstone": "breachstone",
     "simulacrum": "simulacrum",
@@ -148,6 +163,9 @@ _RARITY_ALIASES: dict[str, str] = {
     "white": "normal",
     "普通": "normal",
     "白装": "normal",
+    "一般": "normal",
+    "传奇（烫金）": "uniquefoil",
+    "任何非传奇": "nonunique",
     "magic": "magic",
     "blue": "magic",
     "魔法": "magic",
@@ -166,7 +184,7 @@ _RARITY_ALIASES: dict[str, str] = {
 }
 
 _PRICE_STRING_RE = re.compile(
-    r"^\s*(?P<amt>\d+(?:\.\d+)?)\s*(?P<unit>mirror|annul|divine|div|d|chaos|c|exalted|ex|e|vaal|alch|regal|aug|transmute)?\s*$",
+    r"^\s*(?P<amt>\d+(?:\.\d+)?)\s*(?P<unit>mirror|annul|divine|div|d|chaos|c|exalted|ex|e|vaal|alch|regal|aug|transmute|[\u4e00-\u9fff]+)?\s*$",
     re.I,
 )
 _TIER_PREFIX_RE = re.compile(
@@ -282,13 +300,35 @@ class TradeLinkSampleListing(ListingRanking):
     mods: list[str] = Field(default_factory=list)
 
 
+def _sample_listing(lst: TradeListing) -> TradeLinkSampleListing:
+    return TradeLinkSampleListing(
+        listing_id=lst.listing_id,
+        attribute_score=lst.attribute_score,
+        score_per_exalted=lst.score_per_exalted,
+        pareto_optimal=lst.pareto_optimal,
+        best_value=lst.best_value,
+        label=f"{lst.item_name or ''} {lst.base_type}".strip(),
+        price_amount=lst.price_amount,
+        price_currency=lst.price_currency,
+        price_exalted=lst.price_exalted,
+        sale_type=lst.sale_type.value,
+        gold_fee=lst.fee,
+        item_level=lst.item_level,
+        corrupted=lst.corrupted,
+        mods=list(lst.mod_lines),
+    )
+
+
 class TradeLinkResult(Poe2Model):
+    convergence: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
+    filter_band: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
     mode: Literal["search", "exchange"] = "search"
     league: str = DEFAULT_LEAGUE
     realm: str = "international"
     preset: str | None = None
     trade_url: str
     prefilled_url: str
+    retry_after_seconds: int | None = Field(default=None, exclude_if=lambda v: v is None)
     verified: bool = False
     query_id: str | None = None
     total_matches: int | None = None
@@ -803,6 +843,13 @@ def search_trade_stats(
         limit=max(1, min(limit, 30)),
         bundle=bundle,
     )
+    if get_game_realm() == GameRealm.CN:
+        from poe2brain.i18n.catalog import get_locale_catalog
+
+        labels = get_locale_catalog().trade_stat_labels["zh-CN"]
+        cands = [
+            c for c in cands if c.equipment_filter_key or all(tid in labels for tid in c.trade_ids)
+        ]
     return [
         TradeStatSearchHit(
             ref=c.ref,
@@ -817,16 +864,107 @@ def search_trade_stats(
     ]
 
 
+_CN_CATEGORIES = (
+    set(SLOT_ALIASES_TO_TRADE.values())
+    | {category for _, category in ITEM_CLASS_TO_CATEGORY.values() if category}
+) - {"accessory.trinket", "jewel.abyss", "weapon.runedagger"}
+CN_LOGIN_GUIDE = "请在浏览器登录腾讯国服市集，若筛选条件未保留，请登录后重新打开此链接。"
+
+
+def _cn_search_query(query: Mapping[str, Any]) -> dict[str, Any]:
+    """Use Tencent's search filters and item names, keeping canonical results in English."""
+    from poe2brain.i18n.catalog import get_locale_catalog
+    from poe2brain.i18n.resolver import resolve_entity
+    from poe2brain.i18n.slang import CN_TRADE_UNIQUE_NAMES
+
+    result = dict(query, status={"option": "securable"})
+    if value := result.get("name"):
+        result["name"] = (
+            CN_TRADE_UNIQUE_NAMES.get(value)
+            or resolve_entity(value, category="unique", target_locale="zh-CN")
+            or value
+        )
+    if value := result.get("type"):
+        result["type"] = (
+            cn_exchange_name(value)
+            or resolve_entity(value, category="base_item", target_locale="zh-CN")
+            or value
+        )
+    groups = result.get("filters", {})
+    category = groups.get("type_filters", {}).get("filters", {}).get("category", {}).get("option")
+    if category and category not in _CN_CATEGORIES:
+        raise ValueError(f"国服市集不支持物品分类 {category!r}")
+    if {"map_gold", "map_experience"} & groups.get("map_filters", {}).get("filters", {}).keys():
+        raise ValueError("国服市集不支持地图金币或经验筛选。")
+    labels = get_locale_catalog().trade_stat_labels["zh-CN"]
+    for group in result.get("stats", []):
+        for entry in group["filters"]:
+            key = entry["id"]
+            option = entry.get("value", {}).get("option")
+            if option is not None:
+                key = f"{key}|{option}"
+            if key not in labels:
+                raise ValueError(f"国服词缀表未收录 {key}，请用 --search-stats 核对。")
+    return result
+
+
+def calibrate_filter_band(
+    listing_count: int | None,
+    *,
+    inexact: bool = False,
+    target_min: int = 10,
+    target_max: int = 35,
+    prices_ex: Sequence[float] = (),
+) -> dict[str, Any]:
+    """Guide the next search without presenting a projected count as a measured one."""
+    if not 0 < target_min <= target_max:
+        raise ValueError("Expected a positive listing count window.")
+    if listing_count is None or (inexact and listing_count <= target_max):
+        action = "verify_count"
+    elif listing_count > target_max:
+        action = "tighten"
+    elif listing_count < target_min:
+        action = "relax_optional_filters"
+    else:
+        action = "keep"
+    result = {
+        "listing_count": listing_count,
+        "inexact": inexact,
+        "target_min": target_min,
+        "target_max": target_max,
+        "action": action,
+    }
+    if action == "tighten":
+        prices = sorted(prices_ex)
+        # Anchor a cap to observed eligible asks. A wall of ties cannot be split by price.
+        for rank in range(min(len(prices), target_max), target_min - 1, -1):
+            if rank < len(prices) and prices[rank - 1] < prices[rank]:
+                result["max_price_ex"] = prices[rank - 1]
+                break
+        result["tighten_by"] = "price" if "max_price_ex" in result else "base_and_rolls"
+    return result
+
+
 def build_prefilled_trade_url(
     league: str,
     trade2_query: Mapping[str, Any],
     *,
-    web_base_url: str = GGG_TRADE2_WEB_BASE_URL,
+    web_base_url: str | None = None,
 ) -> str:
     """Build a stateless Trade2 web search URL using the official `?q=<json>` parameter."""
-    enc_league = quote(normalize_league_name(league), safe="")
-    compact = json.dumps(trade2_query, separators=(",", ":"), ensure_ascii=True)
-    return f"{web_base_url.rstrip('/')}/{enc_league}?q={quote(compact, safe='')}"
+    cn = get_game_realm() == GameRealm.CN
+    if cn:
+        trade2_query = dict(trade2_query, query=_cn_search_query(trade2_query["query"]))
+    return _search_url(trade_league(league), trade2_query, cn, web_base_url)
+
+
+def _search_url(
+    league: str, payload: Mapping[str, Any], cn: bool, web_base_url: str | None = None
+) -> str:
+    base = web_base_url or (f"{CN_MARKET_URL}/search/poe2" if cn else GGG_TRADE2_WEB_BASE_URL)
+    payload = dict(payload, query=with_trade_status(payload["query"]))
+    compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=not cn)
+    return f"{base.rstrip('/')}/{quote(league, safe='')}?q={quote(compact, safe='')}"
 
 
 def build_exchange_trade_url(
@@ -834,14 +972,21 @@ def build_exchange_trade_url(
     *,
     query_id: str | None = None,
     exchange_payload: Mapping[str, Any] | None = None,
-    web_base_url: str = GGG_TRADE2_EXCHANGE_WEB_BASE_URL,
+    web_base_url: str | None = None,
 ) -> str:
     """Build a PoE2 Trade2 bulk exchange URL (short `query_id` or stateless `?q=`)."""
-    enc_league = quote(normalize_league_name(league), safe="")
+    cn = get_game_realm() == GameRealm.CN
+    web_base_url = web_base_url or (
+        f"{CN_MARKET_URL}/exchange/poe2" if cn else GGG_TRADE2_EXCHANGE_WEB_BASE_URL
+    )
+    enc_league = quote(trade_league(league), safe="")
     base = f"{web_base_url.rstrip('/')}/{enc_league}"
     if query_id:
         return f"{base}/{query_id}"
     if exchange_payload is not None:
+        exchange_payload = dict(
+            exchange_payload, exchange=with_trade_status(exchange_payload["exchange"])
+        )
         compact = json.dumps(exchange_payload, separators=(",", ":"), ensure_ascii=True)
         return f"{base}?q={quote(compact, safe='')}"
     return base
@@ -874,6 +1019,10 @@ def _parse_price_bound(
         return amt, "chaos"
     if unit_raw in ("e", "ex", "exalted"):
         return amt, "exalted"
+    if not unit_raw.isascii():
+        unit_raw = _COMMON_EXCHANGE_SLUGS.get(unit_raw, unit_raw)
+        if unit_raw not in VALID_PRICE_CURRENCIES:
+            raise ValueError(f"不支持的标价通货 {unit_raw}")
     if unit_raw in VALID_PRICE_CURRENCIES:
         return amt, unit_raw
     return amt, None
@@ -889,18 +1038,46 @@ def _resolve_exchange_slug(name: str, bundle: EE2Bundle) -> str:
     if not raw.isascii():
         from poe2brain.i18n.resolver import resolve_entity
 
+        if tier := re.fullmatch(r"引路石[（(]\s*(\d+)\s*阶[）)]", raw):
+            return f"waystone-{tier[1]}"
         raw = resolve_entity(raw, category="currency") or raw
         low = raw.lower()
-    if raw in bundle.trade_tag_by_name:
-        return bundle.trade_tag_by_name[raw]
     if low in bundle.trade_tag_by_name:
         return bundle.trade_tag_by_name[low]
+    if tier := re.fullmatch(r"waystone \(tier (\d+)\)", low):
+        return f"waystone-{tier[1]}"
+    # Trade2 keys use the reward slug, e.g. sandstorm-visage.
+    if "reliquary key: " in low:
+        low = low.split("reliquary key: ", 1)[1]
     # Slugify fallback (matches official GGG static IDs like 'omen-of-whittling')
     slug = re.sub(r"['’]", "", low)
     slug = re.sub(r"[^a-z0-9]+", "-", slug).strip("-")
     if not slug:
         raise ValueError(f"Could not resolve Trade2 exchange slug for {name!r}.")
     return slug
+
+
+@cache
+def _cn_exchange_names() -> dict[str, str]:
+    """The synced Trade2 currency seed excludes the extra non-exchange EE2 aliases in SQLite."""
+    with gzip.open(BUNDLED_DATA_DIR / "zh_localization.json.gz", "rt", encoding="utf-8") as f:
+        names = json.load(f)["build_names"]["currency"]
+    bundle = get_default_bundle()
+    return {
+        _resolve_exchange_slug(en, bundle): zh
+        for en, zh in names.items()
+        if en != "Uncut Skill Gems"  # separator heading, not a currency
+    }
+
+
+def cn_exchange_name(value: str) -> str | None:
+    """Return the synced display name for a supported Tencent exchange item."""
+    names = _cn_exchange_names()
+    if value in names.values():
+        return value
+    if value.isascii() or value in _COMMON_EXCHANGE_SLUGS:
+        return names.get(_resolve_exchange_slug(value, get_default_bundle()))
+    return None
 
 
 def _resolve_mod_tier_floor(
@@ -1022,7 +1199,7 @@ def _parse_stat_spec(item: Any, *, expect_weight: bool = False) -> _ParsedStatSp
     if not raw_s:
         raise ValueError("Stat constraint cannot be empty.")
 
-    work = raw_s
+    work = raw_s.replace("：", ":")
     weight: float | None = None
     if expect_weight:
         wm = _WEIGHT_SUFFIX_RE.match(work)
@@ -1132,12 +1309,8 @@ def _format_trade2_stat_entry(
     option_val: int | str | None = None,
 ) -> dict[str, Any]:
     """Emit canonical Trade2 stat filter object (`value.option` for option-based stats)."""
-    base_id = tid
-    resolved_opt = option_val
-    if "|" in tid:
-        base_id, _, opt_part = tid.partition("|")
-        if resolved_opt is None and opt_part:
-            resolved_opt = int(opt_part) if opt_part.isdigit() else opt_part
+    base_id, encoded_option = split_trade_stat_id(tid)
+    resolved_opt = option_val if option_val is not None else encoded_option
 
     val_obj: dict[str, Any] = {}
     if resolved_opt is not None:
@@ -1215,6 +1388,10 @@ def _resolve_spec_to_candidate(
         and not best.equipment_filter_key
     ):
         bare_q = spec.query.split(":", 1)[1] if ":" in spec.query else spec.query
+        if not bare_q.isascii():
+            from poe2brain.i18n.modifiers import canonical_item_modifier
+
+            bare_q = canonical_item_modifier(bare_q)
         matched: MatchedStat | None = match_mod_line(bare_q, domain=best.domain, bundle=bundle)
         if matched and matched.value is not None and matched.option_value is None:
             min_v = matched.value
@@ -1319,16 +1496,13 @@ def _build_cn_filter_guide(
     corrupted: bool | None,
 ) -> list[str]:
     from poe2brain.i18n.catalog import get_locale_catalog
-    from poe2brain.i18n.resolver import resolve_entity
 
     labels = get_locale_catalog().trade_stat_labels.get("zh-CN", {})
-    guide: list[str] = [f"国服市集入口: {CN_MARKET_URL}"]
+    guide: list[str] = [CN_LOGIN_GUIDE, "交易状态为立即购买（securable）。"]
     if unique_name:
-        name = resolve_entity(unique_name, category="unique", target_locale="zh-CN")
-        guide.append(f"传奇名称: {name or unique_name}")
+        guide.append(f"传奇名称: {unique_name}")
     if base_type:
-        base = resolve_entity(base_type, category="base_item", target_locale="zh-CN")
-        guide.append(f"基底类型: {base or base_type}")
+        guide.append(f"基底类型: {base_type}")
     if category:
         guide.append(f"物品分类: {category}")
     if min_ilvl is not None:
@@ -1356,6 +1530,98 @@ def _build_cn_filter_guide(
     return guide
 
 
+def is_valid_trade2_url(url: str) -> bool:
+    """Return True iff `url` targets an official HTTPS PoE2 Trade2 search/exchange route."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = urlparse(url.strip())
+        if (
+            parsed.scheme != "https"
+            or parsed.username
+            or parsed.password
+            or parsed.port is not None
+        ):
+            return False
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+    except ValueError:
+        return False
+    if ".." in path.split("/"):
+        return False
+    if host == "www.pathofexile.com":
+        return path.startswith(("/trade2/search/poe2", "/trade2/exchange/poe2"))
+    if host == "poe.game.qq.com":
+        return path == "/trade2" or path.startswith("/trade2/")
+    return False
+
+
+def resolve_trade_status(
+    status: str = "securable",
+    *,
+    buyout_only: bool | None = None,
+    securable: bool | None = None,
+    online: bool | None = None,
+) -> str:
+    """Resolve and validate the Trade2 listing status using canonical precedence."""
+    if online and (securable or buyout_only):
+        raise ValueError("Choose online or instant buyout, not both.")
+    if online:
+        resolved = "online"
+    elif securable or buyout_only:
+        resolved = "securable"
+    elif securable is False or buyout_only is False:
+        resolved = "available"
+    else:
+        resolved = status
+    status_norm = resolved.strip().lower()
+    if status_norm not in VALID_STATUS_OPTIONS:
+        raise ValueError(
+            f"Invalid status {resolved!r}; expected one of {sorted(VALID_STATUS_OPTIONS)}"
+        )
+    return status_norm
+
+
+def open_trade_links(urls: Sequence[str]) -> None:
+    """Open each validated Trade2 URL once, spacing browser requests on the shared IP."""
+    import time
+    import webbrowser
+
+    valid_urls = [u.strip() for u in dict.fromkeys(urls) if is_valid_trade2_url(u)]
+    for index, url in enumerate(valid_urls):
+        if index:
+            time.sleep(TRADE_SEARCH_INTERVAL)
+        webbrowser.open(url)
+
+
+def affix_filter(side: str, count: str | None = None) -> dict[str, Any]:
+    if count is None:
+        return {"id": f"pseudo.pseudo_number_of_empty_{side}_mods", "value": {"min": 1}}
+    match = re.fullmatch(r"([0-3]?)\.\.([0-3]?)", count.strip())
+    if not match or not any(match.groups()):
+        raise ValueError(f"Use min..max for {side}_count, e.g. 1..1")
+    bounds = {k: int(v) for k, v in zip(("min", "max"), match.groups(), strict=True) if v}
+    _validate_range(bounds.get("min"), bounds.get("max"), side)
+    return {"id": f"pseudo.pseudo_number_of_{side}_mods", "value": bounds}
+
+
+def semi_finished_filters(filters: dict[str, Any]) -> None:
+    for key in ("corrupted", "desecrated", "sanctified"):
+        _set_tri_bool(filters, "misc_filters", key, False)
+    filters.get("trade_filters", {}).get("filters", {}).pop("account", None)
+
+
+def exalted_price_bounds(price: dict[str, Any], rates: Mapping[str, float]) -> None:
+    currency = price.pop("option", None)
+    if currency in (None, "exalted", "exalted_divine"):
+        return
+    if currency not in rates:
+        raise ValueError(f"Missing {currency} exchange rate. Supply an Exalted price.")
+    for key in ("min", "max"):
+        if key in price:
+            price[key] = round(price[key] * rates[currency], 4)
+
+
 def build_trade_link(
     *,
     # Preset & League / Mode
@@ -1371,6 +1637,7 @@ def build_trade_link(
     fetch_sample: int = 0,
     # Item identity & type filters
     category: str | None = None,
+    slot: str | None = None,
     base_type: str | None = None,
     unique_name: str | None = None,
     rarity: str | None = None,
@@ -1433,6 +1700,13 @@ def build_trade_link(
     min_map_exp: int | None = None,
     ultimatum_hint: str | None = None,
     # Misc / Craft-state filters
+    empty_prefix: bool = False,
+    empty_suffix: bool = False,
+    prefix_count: str | None = None,
+    suffix_count: str | None = None,
+    undesecrated: bool = False,
+    unsanctified: bool = False,
+    semi_finished_preset: str | None = None,
     min_gem_level: int | None = None,
     max_gem_level: int | None = None,
     min_gem_sockets: int | None = None,
@@ -1469,6 +1743,8 @@ def build_trade_link(
     # Dependency injection
     bundle: EE2Bundle | None = None,
     trade2_client: Trade2Client | None = None,
+    defer_price_conversion: bool = False,
+    adaptive: bool = False,
 ) -> TradeLinkResult:
     """Build a verified PoE2 Trade2 search or bulk exchange URL for any trade scenario."""
     if bundle is None:
@@ -1482,24 +1758,19 @@ def build_trade_link(
         if unique_name:
             unique_name = resolve_entity(unique_name, category="unique") or unique_name
 
-    resolved_league = normalize_league_name(league)
     realm = get_game_realm()
     is_cn = realm == GameRealm.CN
+    resolved_league = trade_league(league)
     realm_str = realm.value if realm is not None else "international"
 
-    if online and (securable or buyout_only):
-        raise ValueError("Choose online or instant buyout, not both.")
-    if online:
-        status = "online"
-    elif securable or buyout_only:
-        status = "securable"
-    elif securable is False or buyout_only is False:
-        status = "available"
-    status_norm = status.strip().lower()
-    if status_norm not in VALID_STATUS_OPTIONS:
-        raise ValueError(
-            f"Invalid status {status!r}; expected one of {sorted(VALID_STATUS_OPTIONS)}"
-        )
+    status_norm = resolve_trade_status(
+        status, buyout_only=buyout_only, securable=securable, online=online
+    )
+
+    if adaptive:
+        if is_cn or exchange_want or exchange_have:
+            raise ValueError("Adaptive search requires an international weighted item search")
+        status_norm = "securable"
 
     # Bulk Currency Exchange Mode
     if exchange_want is not None or exchange_have is not None:
@@ -1511,9 +1782,13 @@ def build_trade_link(
         have_raw = [exchange_have] if isinstance(exchange_have, str) else list(exchange_have)
         want_slugs = [_resolve_exchange_slug(x, bundle) for x in want_raw]
         have_slugs = [_resolve_exchange_slug(x, bundle) for x in have_raw]
-        ex_status = "online" if status_norm == "securable" else status_norm
+        if is_cn:
+            tags = _cn_exchange_names()
+            for slug in want_slugs + have_slugs:
+                if slug not in tags:
+                    raise ValueError(f"国服兑换表未收录 {slug!r}，请核对通货名称。")
         ex_inner: dict[str, Any] = {
-            "status": {"option": ex_status},
+            "status": {"option": status_norm},
             "have": have_slugs,
             "want": want_slugs,
         }
@@ -1522,13 +1797,15 @@ def build_trade_link(
         ex_web_payload = {"exchange": ex_inner}
         prefilled = build_exchange_trade_url(resolved_league, exchange_payload=ex_web_payload)
         warnings: list[str] = []
+        retry_after = None
         verified = False
         qid: str | None = None
         total_matches: int | None = None
-        trade_url = CN_MARKET_URL if is_cn else prefilled
+        trade_url = prefilled
         cn_guide = (
             [
-                f"国服市集入口: {CN_MARKET_URL}",
+                CN_LOGIN_GUIDE,
+                f"兑换状态为 {status_norm}，登录前无法验证报价和状态。",
                 f"想买 (want): {', '.join(want_raw)} ({', '.join(want_slugs)})",
                 f"支付 (have): {', '.join(have_raw)} ({', '.join(have_slugs)})",
             ]
@@ -1544,7 +1821,7 @@ def build_trade_link(
                     have=have_slugs,
                     want=want_slugs,
                     league=resolved_league,
-                    status_option=ex_status,
+                    status_option=status_norm,
                     minimum=min_stock,
                 )
                 verified = True
@@ -1569,6 +1846,9 @@ def build_trade_link(
                     f"Live exchange check failed (HTTP {exc.response.status_code}); "
                     "returned stateless prefilled URL."
                 )
+            except TradeRateLimited as exc:
+                retry_after = exc.retry_after
+                warnings.append(str(exc))
             except (httpx.HTTPError, OSError) as exc:
                 warnings.append(
                     f"Live exchange check unavailable ({type(exc).__name__}); "
@@ -1580,6 +1860,7 @@ def build_trade_link(
 
         return TradeLinkResult(
             mode="exchange",
+            retry_after_seconds=retry_after,
             league=resolved_league,
             realm=realm_str,
             trade_url=trade_url,
@@ -1587,7 +1868,7 @@ def build_trade_link(
             verified=verified,
             query_id=qid,
             total_matches=total_matches,
-            status=ex_status,
+            status=status_norm,
             trade2_query=ex_web_payload,
             summary=(
                 f"Bulk Exchange: want {', '.join(want_slugs)} for {', '.join(have_slugs)} "
@@ -1597,6 +1878,31 @@ def build_trade_link(
             cn_market_url=CN_MARKET_URL if is_cn else None,
             cn_filter_guide=cn_guide,
         )
+
+    if semi_finished_preset:
+        if semi_finished_preset == "magic_essence":
+            rarity = "magic"
+            prefix_count = suffix_count = "1..1"
+        elif semi_finished_preset == "exact1_alloy":
+            rarity = "rare"
+            if not suffix_count:
+                prefix_count = "1..1"
+        elif semi_finished_preset == "open_desecrate":
+            rarity = "rare"
+            if empty_prefix:
+                suffix_count = "3..3"
+            else:
+                prefix_count, empty_suffix = "3..3", True
+        elif semi_finished_preset == "3pref_battle":
+            rarity = "rare"
+            category = category or "weapon.crossbow"
+            prefix_count, suffix_count = "3..3", suffix_count or "1..3"
+        else:
+            raise ValueError(f"Unknown semi-finished preset {semi_finished_preset!r}")
+    if undesecrated:
+        desecrated = False
+    if unsanctified:
+        sanctified = False
 
     # Apply Preset (Composable with Caller Overrides)
     resolved_preset_name: str | None = None
@@ -1658,7 +1964,7 @@ def build_trade_link(
         preset_any_stats = list(p_spec.any_stats)
         preset_min_any = p_spec.min_any_match
 
-    trade_cat = resolve_slot_or_category(category)
+    trade_cat = resolve_slot_or_category(category) or resolve_slot_or_category(slot)
     stat_cat = trade_cat or _infer_category_from_item(
         base_type=base_type, unique_name=unique_name, bundle=bundle
     )
@@ -1666,7 +1972,7 @@ def build_trade_link(
     if from_build is not None:
         from poe2brain.trade.build_search import build_preferences
 
-        build_context = build_preferences(from_build, stat_cat, bundle)
+        build_context = build_preferences(from_build, stat_cat, bundle, slot=slot or category)
         custom = (
             list(weighted_stats.items())
             if isinstance(weighted_stats, Mapping)
@@ -1684,7 +1990,11 @@ def build_trade_link(
         if min_spirit is None:
             min_spirit = build_context["min_spirit"]
         if min_pdps is None:
-            min_pdps = build_context["min_pdps"]
+            min_pdps = build_context.get("min_pdps")
+        if min_edps is None:
+            min_edps = build_context.get("min_edps")
+        if min_dps is None:
+            min_dps = build_context.get("min_dps")
 
     soft_resists = (
         resolved_preset_name == "tri_res_life"
@@ -1695,6 +2005,12 @@ def build_trade_link(
         and max_weight is None
     )
     warnings: list[str] = []
+    if is_cn:
+        if status_norm != "securable":
+            warnings.append(f"国服市集只列出立即购买，已将 {status_norm} 改为 securable。")
+        status_norm = "securable"
+        if live:
+            warnings.append("国服市集需登录，已生成预填链接，未查询实时价格或匹配数量。")
     if soft_resists:
         preset_stats = []
         weighted_stats = {"total life": 1, "total res": 2}
@@ -1802,6 +2118,28 @@ def build_trade_link(
     # Trade filters (price, gold fee, indexed, collapse, sale_type, seller)
     min_p_amt, min_p_cur = _parse_price_bound(min_price)
     max_p_amt, max_p_cur = _parse_price_bound(max_price)
+    if adaptive:
+        from poe2brain.trade.value_picks import _resolve_currency_rates_with_provenance
+
+        rate_client = (trade2_client or Trade2Client()) if live else None
+        try:
+            rates, _, rate_source, fallback = _resolve_currency_rates_with_provenance(
+                resolved_league, trade2_client=rate_client, allow_live=live, probe_exchange=False
+            )
+        finally:
+            if rate_client is not None and trade2_client is None:
+                rate_client.close()
+        for cur in {min_p_cur, max_p_cur} & fallback:
+            warnings.append(f"Using fallback rate of {rates[cur]:g} Ex per {cur}.")
+        if not price_currency:
+            for unit in (min_p_cur, max_p_cur):
+                if unit and unit not in rates:
+                    raise ValueError(f"Missing {unit} exchange rate")
+            if min_p_cur:
+                min_p_amt = round(min_p_amt * rates[min_p_cur], 4)
+            if max_p_cur:
+                max_p_amt = round(max_p_amt * rates[max_p_cur], 4)
+            min_p_cur = max_p_cur = None
     if max_p_cur and min_p_cur and max_p_cur != min_p_cur:
         raise ValueError(
             f"Conflicting min_price currency ({min_p_cur}) and max_price currency ({max_p_cur})."
@@ -1810,7 +2148,7 @@ def build_trade_link(
     if price_currency is not None:
         c_low = price_currency.strip().lower()
         c_alias = {"d": "divine", "div": "divine", "c": "chaos", "e": "exalted", "ex": "exalted"}
-        explicit = c_alias.get(c_low, c_low)
+        explicit = c_alias.get(c_low, _COMMON_EXCHANGE_SLUGS.get(c_low, c_low))
         if eff_cur and eff_cur != explicit:
             raise ValueError(
                 f"Conflicting price currency ({eff_cur}) and price_currency ({explicit})."
@@ -2170,6 +2508,7 @@ def build_trade_link(
             "weapon.flail",
             "weapon.warstaff",
             "weapon.talisman",
+            "weapon.trap",
         ) and any("to critical hit chance" in t for t in filter_texts):
             warnings.append(
                 "PoE2 1.0.0 official change (https://pathofexile2.com/community/post/683): "
@@ -2178,6 +2517,36 @@ def build_trade_link(
             )
 
     and_filters = list(and_by_stat.values())
+    for side, empty, count in (
+        ("prefix", empty_prefix, prefix_count),
+        ("suffix", empty_suffix, suffix_count),
+    ):
+        if empty:
+            and_filters.append(affix_filter(side))
+        if count is not None:
+            and_filters.append(affix_filter(side, count))
+    has_slots = has_affix_slots([*explicit_groups, *auto_count_groups, {"filters": and_filters}])
+    if has_slots:
+        semi_finished_filters(filters_block)
+        if seller_account:
+            warnings.append("Semi-finished searches omit the seller account.")
+        if any(g["type"] == "weight" for g in explicit_groups):
+            explicit_groups = [g for g in explicit_groups if g["type"] != "weight"]
+            resolved_filters = [f for f in resolved_filters if f.group_type != "weight"]
+            warnings.append("Anonymous affix-count searches omit weighted preferences.")
+            if sort == "weight_desc" or (isinstance(sort, Mapping) and "statgroup.0" in sort):
+                sort = "price_asc"
+        price = filters_block.get("trade_filters", {}).get("filters", {}).get("price", {})
+        if price.get("option") and not defer_price_conversion:
+            from poe2brain.trade.value_picks import _resolve_currency_rates_with_provenance
+
+            rates, _, _, fallback = _resolve_currency_rates_with_provenance(
+                resolved_league, trade2_client=trade2_client, allow_live=live and not is_cn
+            )
+            currency = price["option"]
+            if currency in fallback:
+                warnings.append(f"Using fallback rate of {rates[currency]:g} Ex per {currency}.")
+            exalted_price_bounds(price, rates)
     for entry in and_filters:
         bounds = entry.get("value", {})
         _validate_range(bounds.get("min"), bounds.get("max"), entry["id"])
@@ -2231,17 +2600,51 @@ def build_trade_link(
     if "statgroup.0" in resolved_sort and (not stats_list or stats_list[0]["type"] != "weight"):
         raise ValueError("weight_desc requires weighted stats.")
     payload: dict[str, Any] = {"query": inner_query, "sort": resolved_sort}
-    prefilled_url = build_prefilled_trade_url(resolved_league, payload)
+    if is_cn:
+        payload["query"] = _cn_search_query(inner_query)
+    prefilled_url = _search_url(resolved_league, payload, is_cn)
 
+    retry_after = None
     verified = False
     qid = None
     total_matches = None
     inexact = False
-    trade_url = CN_MARKET_URL if is_cn else prefilled_url
+    trade_url = prefilled_url
     distribution = None
     sample_listings: list[TradeLinkSampleListing] = []
 
-    if live and not is_cn:
+    convergence = None
+    if adaptive:
+        from poe2brain.pob.profile import BuildSemanticProfile
+        from poe2brain.trade.upgrade_queries import converge_weighted_trade_query
+
+        profile = None
+        if build_context and build_context.get("semantic_profile"):
+            profile = BuildSemanticProfile.model_validate(build_context["semantic_profile"])
+        client = (trade2_client or Trade2Client()) if live else None
+        try:
+            payload, convergence, matches = converge_weighted_trade_query(
+                payload,
+                league=resolved_league,
+                client=client,
+                rates=rates,
+                category=stat_cat,
+                profile=profile,
+            )
+        finally:
+            if client is not None and trade2_client is None:
+                client.close()
+        convergence["rate_source"] = rate_source
+        prefilled_url = trade_url = convergence["url"]
+        retry_after = convergence["retry_after_seconds"]
+        total_matches = convergence["final_count"]
+        if total_matches is not None:
+            inexact = convergence["steps"][convergence["selected_step"]]["inexact"]
+            warnings.append("Counts cover public candidates. Fetched listings are scored locally.")
+        if convergence["failure"]:
+            warnings.append(f"Adaptive search stopped ({convergence['failure']}).")
+        sample_listings = [_sample_listing(row) for row in matches[: fetch_sample or 35]]
+    elif live and not is_cn:
         owns_client = trade2_client is None
         client = trade2_client or Trade2Client()
         try:
@@ -2293,25 +2696,7 @@ def build_trade_link(
                 distribution = sample.distribution
                 warnings.extend(sample.fixer_warnings)
                 for lst in parsed_rows[:cap]:
-                    lbl = f"{lst.item_name or ''} {lst.base_type}".strip()
-                    sample_listings.append(
-                        TradeLinkSampleListing(
-                            listing_id=lst.listing_id,
-                            attribute_score=lst.attribute_score,
-                            score_per_exalted=lst.score_per_exalted,
-                            pareto_optimal=lst.pareto_optimal,
-                            best_value=lst.best_value,
-                            label=lbl,
-                            price_amount=lst.price_amount,
-                            price_currency=lst.price_currency,
-                            price_exalted=lst.price_exalted,
-                            sale_type=lst.sale_type.value,
-                            gold_fee=lst.fee,
-                            item_level=lst.item_level,
-                            corrupted=lst.corrupted,
-                            mods=list(lst.mod_lines[:8]),
-                        )
-                    )
+                    sample_listings.append(_sample_listing(lst))
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 400:
                 err_body = exc.response.text
@@ -2333,6 +2718,9 @@ def build_trade_link(
                     f"Live Trade2 search failed (HTTP {exc.response.status_code}); "
                     "returned stateless prefilled URL."
                 )
+        except TradeRateLimited as exc:
+            retry_after = exc.retry_after
+            warnings.append(str(exc))
         except (httpx.HTTPError, OSError) as exc:
             warnings.append(
                 f"Live Trade2 search unavailable ({type(exc).__name__}); "
@@ -2341,6 +2729,12 @@ def build_trade_link(
         finally:
             if owns_client:
                 client.close()
+
+    if not is_cn and resolved_sort == {"statgroup.0": "desc"}:
+        warnings.append(
+            "If Trade2 opens sorted by price, click Sum on a result to rank "
+            "the highest weighted scores first."
+        )
 
     # Build human-readable summary
     parts: list[str] = []
@@ -2366,8 +2760,8 @@ def build_trade_link(
     cn_guide = (
         _build_cn_filter_guide(
             category=trade_cat,
-            base_type=base_type,
-            unique_name=unique_name,
+            base_type=payload["query"].get("type"),
+            unique_name=payload["query"].get("name"),
             resolved_filters=resolved_filters,
             max_price=max_price,
             min_ilvl=min_ilvl,
@@ -2379,6 +2773,11 @@ def build_trade_link(
 
     return TradeLinkResult(
         mode="search",
+        convergence=convergence,
+        filter_band=calibrate_filter_band(
+            total_matches, inexact=inexact, prices_ex=[row.price_exalted for row in sample_listings]
+        ),
+        retry_after_seconds=retry_after,
         league=resolved_league,
         realm=realm_str,
         preset=resolved_preset_name,
@@ -2436,7 +2835,8 @@ def build_weighted_sum_trade_query(
     if bundle is None:
         bundle = get_default_bundle()
 
-    resolved_league = normalize_league_name(league)
+    is_cn = get_game_realm() == GameRealm.CN
+    resolved_league = trade_league(league)
     status_norm = status.strip().lower()
     if status_norm not in VALID_STATUS_OPTIONS:
         raise ValueError(
@@ -2594,8 +2994,10 @@ def build_weighted_sum_trade_query(
     if filters_block:
         inner_query["filters"] = filters_block
 
+    if is_cn:
+        inner_query = _cn_search_query(inner_query)
     trade_payload: dict[str, Any] = {"query": inner_query, "sort": resolved_sort}
-    prefilled_url = build_prefilled_trade_url(resolved_league, trade_payload)
+    prefilled_url = _search_url(resolved_league, trade_payload, is_cn)
 
     return {
         "query": inner_query,
@@ -2623,6 +3025,7 @@ __all__ = [
     "build_prefilled_trade_url",
     "build_trade_link",
     "build_weighted_sum_trade_query",
+    "calibrate_filter_band",
     "list_trade_presets",
     "search_trade_stats",
 ]

@@ -8,7 +8,7 @@ from typing import Annotated, Any
 import typer
 
 from poe2brain.cli.common import JsonOpt, _read_item_input, _run_cli, console
-from poe2brain.config import DEFAULT_LEAGUE, normalize_league_name
+from poe2brain.config import DEFAULT_LEAGUE, trade_league
 from poe2brain.models.trade import BudgetObjective, BudgetOffer
 
 
@@ -17,6 +17,146 @@ def _ranking_text(row: dict[str, Any]) -> str:
         return ""
     value = " | Best value" if row["best_value"] else ""
     return f" | Score {row['attribute_score']:g} ({row['score_per_exalted']:g}/Ex){value}"
+
+
+def _pct_text(val: float | None) -> str:
+    return "N/A" if val is None else f"{val:+.1f}%"
+
+
+def _render_curated_picks(data: dict[str, Any], *, title_prefix: str = "Curated Buy Picks") -> None:
+    if "slots" in data:
+        best_b = data.get("estimated_best_bundle_ex")
+        bud_b = data.get("estimated_budget_bundle_ex")
+        bundle_txt = (
+            f" | Best bundle ~{best_b:g} Ex (Budget ~{bud_b:g} Ex)"
+            if best_b is not None and bud_b is not None
+            else ""
+        )
+        console.print(
+            f"[bold cyan]{title_prefix} — Shopping List ({data['league']} | "
+            f"{data['total_slots']} slots{bundle_txt})[/bold cyan]"
+        )
+        for slot_entry in data["slots"]:
+            _render_curated_picks(slot_entry, title_prefix=f"Slot: {slot_entry['slot']}")
+        if cart := data.get("joint_cart"):
+            res_s = "/".join(f"{v:.0f}" for v in cart.get("resistances", {}).values())
+            skipped = cart.get("skipped_slots") or []
+            verdict = "OK" if cart["feasible"] else cart["status"].replace("_", " ").upper()
+            scope = " for evaluated slots only" if skipped else ""
+            console.print(
+                f"[bold cyan]Joint cart[/bold cyan] {verdict}{scope} | "
+                f"{cart['total_price_ex']:g} Ex | res {res_s or '?'} | "
+                f"DPS {_pct_text(cart.get('dps_gain_pct'))} "
+                f"EHP {_pct_text(cart.get('ehp_gain_pct'))}",
+                markup=False,
+            )
+            if skipped:
+                console.print(f"  Not simulated: {'; '.join(skipped)}", markup=False)
+            unmeasured = [f"{k} unmeasured" for k in cart.get("unmeasured", [])]
+            for line in [*cart.get("swaps", []), *cart.get("violations", []), *unmeasured]:
+                console.print(f"  {line}", markup=False)
+            if cart.get("equip_order"):
+                console.print(f"  Equip order: {' -> '.join(cart['equip_order'])}", markup=False)
+        for w in data.get("equip_order_warnings", []):
+            console.print(f"  [yellow]Equip order:[/yellow] {w}")
+        for rec in data.get("socketables", []):
+            opts = "; ".join(
+                f"{o['name']} x{o['sockets_filled']} {o['total_cost_ex']:g} Ex "
+                f"(DPS {_pct_text(o.get('dps_gain_pct'))}, EHP {_pct_text(o.get('ehp_gain_pct'))})"
+                for o in rec["options"]
+            )
+            console.print(
+                f"  Sockets {rec['item_label']} ({rec['open_sockets']} open): "
+                f"{rec.get('simulation_error') or opts or 'none'}",
+                markup=False,
+            )
+        for w in data.get("warnings", []):
+            console.print(f"  [yellow]Warning:[/yellow] {w}")
+        return
+
+    ms = data.get("market_summary") or {}
+    lbl = data.get("target_label") or data.get("equipment_slot") or "Trade2"
+    med_ex = ms.get("median_price_ex")
+    med_s = f" | median {med_ex:g} Ex" if med_ex is not None else ""
+    dp_s = " | dual-pass" if ms.get("dual_pass") else ""
+    console.print(
+        f"[bold cyan]{title_prefix} — {lbl}[/bold cyan] "
+        f"(sampled {ms.get('fetched_count', 0)}, {ms.get('deduplicated_count', 0)} distinct"
+        f"{med_s}{dp_s})"
+    )
+    if deal := data.get("craft_vs_buy"):
+        console.print(
+            f"  {deal['verdict'] or 'Insufficient quotes'} | "
+            f"finished {deal['finished_floor_ex']} Ex | "
+            f"expected craft {deal['expected_total_ex']} Ex | "
+            f"savings {deal['savings_ex']} Ex"
+        )
+        if deal.get("lever"):
+            console.print("  " + " + ".join([*deal["omens"], deal["lever"]]))
+            console.print(f"  {deal['trade_url']}", markup=False)
+    picks = data.get("top_picks") or []
+    if not picks:
+        console.print("  No eligible curated picks matched.")
+    for pick in picks:
+        div_s = f" ({pick['price_div']:.2f} Div)" if pick.get("price_div") is not None else ""
+        fee_s = f", {pick['gold_fee']:,} Gold" if pick.get("gold_fee") is not None else ""
+        seller = pick.get("seller_account") or pick.get("account_name") or "unknown"
+        seller_s = f" @{seller}" if seller and seller != "unknown" else ""
+        pob_s = (
+            f" | PoB {pick['pob_gain_pct']:+.1f}% ({pick['gain_per_ex']:+.2f}%/Ex)"
+            if pick.get("pob_gain_pct") is not None and pick.get("gain_per_ex") is not None
+            else ""
+        )
+        disc_s = (
+            f" | vs median {pick['discount_vs_median_pct']:+.0f}%"
+            if pick.get("discount_vs_median_pct") is not None
+            else ""
+        )
+        console.print(
+            f"  #{pick['rank']} [{pick['pick_role']}] {pick['label']}{seller_s} — "
+            f"{pick['price_ex']:g} Ex{div_s}{fee_s} | "
+            f"Value {pick['value_score']:.1f} | Roll {pick['roll_percentile']:.0f}%{pob_s}{disc_s}",
+            markup=False,
+        )
+        console.print(f"     {pick['why_best_value']}", markup=False)
+        if pick.get("pin_verified") is not None:
+            pin_state = "verified" if pick["pin_verified"] else "unverified"
+            console.print(
+                f"     Pin {pin_state}: {pick.get('pinned_match_count')} Trade2 match(es)",
+                markup=False,
+            )
+        if pick.get("dead_mods"):
+            console.print(f"     Dead mods: {'; '.join(pick['dead_mods'])}", markup=False)
+        for line in pick.get("mods", ()):
+            console.print(f"     {line}", markup=False)
+        if plan := pick.get("socket_plan"):
+            console.print(
+                f"     {plan['socketable']} uses one socket, {plan['remaining_sockets']} left"
+                f" | {plan['total_ex']:g} Ex including socket opportunity cost"
+            )
+        console.print(f"     Seller Search (Buy): {pick['buy_url']}", markup=False, soft_wrap=True)
+        if url := pick.get("permanent_url"):
+            console.print(f"     Anonymous search {url}", markup=False, soft_wrap=True)
+    receipt = ms.get("verification_receipt", {})
+    for comparison in receipt.get("gem_comparisons", ()):
+        price = comparison["corrupted_ex"]
+        corrupted = f"{price:g} Ex" if price is not None else "no eligible quote"
+        console.print(
+            f"  {comparison['gem']} Lv{comparison['gem_level']} {comparison['verdict']}"
+            f" | clean + 4 GCP {comparison['clean_plus_4gcp_ex']:g} Ex"
+            f" | corrupted {corrupted}"
+        )
+    if receipt:
+        console.print(
+            f"  {receipt['currency_basis']['source']} | rejected {receipt['rejected_by_reason']}"
+            f" | unverified {', '.join(receipt['unverified_steps']) or 'none'}",
+            markup=False,
+        )
+    fb_url = data.get("fallback_search_url") or data.get("trade_url")
+    if fb_url:
+        console.print(f"  Fallback search: {fb_url}", markup=False, soft_wrap=True)
+    for w in data.get("warnings", []):
+        console.print(f"  [yellow]Warning:[/yellow] {w}")
 
 
 def Table(*args: Any, **kwargs: Any) -> Any:
@@ -49,34 +189,41 @@ def parsed_item_to_pob2_text(*args: Any, **kwargs: Any) -> Any:
     return _impl(*args, **kwargs)
 
 
-def _mcp() -> Any:
-    from poe2brain import mcp_server
-
-    return mcp_server
-
-
 def execute_find_upgrades(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    return dict(_mcp().execute_find_upgrades(*args, **kwargs))
+    from poe2brain.mcp import trade_tools
+
+    return dict(trade_tools.execute_find_upgrades(*args, **kwargs))
 
 
 def execute_plan_upgrades(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    return dict(_mcp().execute_plan_upgrades(*args, **kwargs))
+    from poe2brain.mcp import trade_tools
+
+    return dict(trade_tools.execute_plan_upgrades(*args, **kwargs))
 
 
 def execute_scan_arbitrage(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    return dict(_mcp().execute_scan_arbitrage(*args, **kwargs))
+    from poe2brain.mcp import trade_tools
+
+    return dict(trade_tools.execute_scan_arbitrage(*args, **kwargs))
 
 
 def execute_triage_dump(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    return dict(_mcp().execute_triage_dump(*args, **kwargs))
+    from poe2brain.mcp import trade_tools
+
+    return dict(trade_tools.execute_triage_dump(*args, **kwargs))
 
 
 def get_economy_service() -> Any:
-    return _mcp().get_economy_service()
+    from poe2brain.mcp import common
+
+    return common.get_economy_service()
 
 
 def get_trade_advisor() -> Any:
-    return _mcp().get_trade_advisor()
+    from poe2brain.mcp import common
+
+    return common.get_trade_advisor()
+
 
 econ_app = typer.Typer(
     help="Pillar 3a: Live PoE2 currency & unique economy (Exalted = 1.0).",
@@ -99,13 +246,21 @@ def econ_price_cmd(
         typer.Option("--category", help="Use base for clean ilvl 80+, unique for named gear."),
     ] = None,
     json_output: JsonOpt = False,
+    bypass_cache: Annotated[bool, typer.Option("--no-cache")] = False,
 ) -> None:
     """Look up live PoE2 CurrencyQuote normalized to {exalted, chaos, divine} (Exalted = 1.0)."""
 
     def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.trade_tools import require_live_market
+
         require_text_for_socket_query(query)
+        require_live_market(league, query=query, category=category)
         econ = get_economy_service()
-        rates = econ.get_reference_rates(league)
+        rates = (
+            econ.get_reference_rates(league, force_refresh=True)
+            if bypass_cache
+            else econ.get_reference_rates(league)
+        )
         quote = econ.get_price(query, league=league, category=category)
         if quote is None:
             raise KeyError(f"No market quote found for {query!r} in {league!r}.")
@@ -179,13 +334,21 @@ def econ_rate_limits_cmd(json_output: JsonOpt = False) -> None:
 def econ_rates_cmd(
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
     json_output: JsonOpt = False,
+    bypass_cache: Annotated[bool, typer.Option("--no-cache")] = False,
 ) -> None:
     """Show live Exalted / Chaos / Divine reference ratios and active PoE2 leagues."""
 
     def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.trade_tools import require_live_market
+
+        require_live_market(league, query="rates")
         econ = get_economy_service()
-        rates = econ.get_reference_rates(league)
-        leagues = econ.list_leagues()
+        rates = (
+            econ.get_reference_rates(league, force_refresh=True)
+            if bypass_cache
+            else econ.get_reference_rates(league)
+        )
+        leagues = econ.list_leagues(force_refresh=True) if bypass_cache else econ.list_leagues()
         return {
             "rates": rates.model_dump(mode="json"),
             "leagues": [lg.model_dump(mode="json") for lg in leagues],
@@ -220,12 +383,17 @@ def econ_scan_cmd(
     limit: Annotated[int, typer.Option("--limit", "-n", help="Max opportunities to return.")] = 20,
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
     json_output: JsonOpt = False,
+    bypass_cache: Annotated[bool, typer.Option("--no-cache")] = False,
 ) -> None:
     """Scan high-liquidity PoE2 exchange movers, cross-source spreads, and chanceable Uniques."""
 
     def _compute() -> dict[str, Any]:
         econ = get_economy_service()
-        rates = econ.get_reference_rates(league)
+        rates = (
+            econ.get_reference_rates(league, force_refresh=True)
+            if bypass_cache
+            else econ.get_reference_rates(league)
+        )
         opps = econ.scan_market_opportunities(
             league=league,
             category=category,
@@ -267,6 +435,7 @@ def econ_replay_cmd(
     json_output: JsonOpt = False,
 ) -> None:
     """Compare an item or rank movers from the first or specified day to the latest sample."""
+    from poe2brain.mcp.trade_tools import execute_market_replay
 
     def _render(data: dict[str, Any]) -> None:
         table = Table(title=f"{data['league']} — market replay (UTC)")
@@ -288,7 +457,7 @@ def econ_replay_cmd(
 
     _run_cli(
         json_output,
-        lambda: _mcp().execute_market_replay(item=item, since=since, league=league),
+        lambda: execute_market_replay(item=item, since=since, league=league),
         _render,
     )
 
@@ -304,7 +473,7 @@ def econ_bosses_cmd(
     ] = None,
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
     force_refresh: Annotated[
-        bool, typer.Option("--refresh", help="Force live economy refresh.")
+        bool, typer.Option("--refresh", "--no-cache", help="Force live economy refresh.")
     ] = False,
     json_output: JsonOpt = False,
 ) -> None:
@@ -390,7 +559,7 @@ def econ_farming_cmd(
     ] = None,
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
     force_refresh: Annotated[
-        bool, typer.Option("--refresh", help="Force live economy refresh.")
+        bool, typer.Option("--refresh", "--no-cache", help="Force live economy refresh.")
     ] = False,
     atlas_points: Annotated[
         int | None, typer.Option(min=0, help="Plan Atlas passives for each farming loop.")
@@ -400,7 +569,7 @@ def econ_farming_cmd(
     """Rank PoE2 league-start & Atlas farming loops with live prices & optional PoB2 fit."""
 
     def _compute() -> dict[str, Any]:
-        from poe2brain.mcp_server import execute_farming_strategy
+        from poe2brain.mcp.trade_tools import execute_farming_strategy
 
         return execute_farming_strategy(
             stage=stage,
@@ -565,15 +734,38 @@ def econ_arbitrage_cmd(
         ),
     ] = True,
     limit: Annotated[
-        int, typer.Option("--limit", "-n", help="Maximum arbitrage opportunities to return.")
-    ] = 25,
+        int | None, typer.Option("--limit", "-n", help="Maximum total opportunities.")
+    ] = None,
+    lane: Annotated[str | None, typer.Option(help="light_craft or pure_exchange.")] = None,
+    min_leg_volume_div: Annotated[
+        float, typer.Option(help="Daily Div floor on each pure exchange leg.")
+    ] = 150,
+    max_picks: Annotated[
+        int | None, typer.Option(help="Picks per lane (default 3, or --limit).")
+    ] = None,
+    light_crafts: Annotated[
+        Path | None,
+        typer.Option(
+            help="JSON array of kind, base, finished rows or finished_query and prices_ex."
+        ),
+    ] = None,
+    pair_volumes: Annotated[
+        Path | None, typer.Option(help="JSON of item-slug/currency to daily Div volume.")
+    ] = None,
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
     json_output: JsonOpt = False,
 ) -> None:
     """Scan PoE2 conversions/spreads or build a Gold-disciplined compounding ladder."""
 
     def _compute() -> dict[str, Any]:
+        import json
+
         return execute_scan_arbitrage(
+            lane=lane,
+            min_leg_volume_div=min_leg_volume_div,
+            max_picks=max_picks,
+            light_crafts=json.loads(light_crafts.read_text()) if light_crafts else None,
+            pair_volumes_24h_div=json.loads(pair_volumes.read_text()) if pair_volumes else None,
             budget=budget,
             gold=gold,
             min_volume_divine=min_volume_divine,
@@ -607,7 +799,7 @@ def econ_arbitrage_cmd(
             for rg in data.get("rungs", []):
                 table.add_row(
                     str(rg["rung_index"]),
-                    str(rg["title"])[:60],
+                    f"{rg['title'][:60]}\n{rg['execution_depth_status']}",
                     f"{rg['cycles_executed']}x",
                     f"{rg['ending_bankroll_divine']:.2f}",
                     f"{rg['gold_spent_on_rung']:,}",
@@ -615,23 +807,28 @@ def econ_arbitrage_cmd(
             console.print(table)
             return
 
+        chaos = data["chaos_exalted"]
+        chaos_text = f"{chaos:.2f} Ex" if chaos is not None else "unknown"
         table = Table(
             title=(
                 f"PoE2 Arbitrage Scanner — {data['league']} "
                 f"(1 Div = {data['divine_exalted']:.1f} Ex, "
-                f"1 Chaos = {data['chaos_exalted']:.2f} Ex)"
+                f"1 Chaos = {chaos_text})"
             )
         )
-        table.add_column("Mechanism", style="cyan")
+        table.add_column("Lane / depth", style="cyan")
         table.add_column("Title", style="bold")
-        table.add_column("Profit (Div)", justify="right", style="green")
+        table.add_column("Est. Div", justify="right", style="green")
+        table.add_column("Ex / click", justify="right")
         table.add_column("ROI %", justify="right")
         table.add_column("Ex / 10k Gold", justify="right")
-        for opp in data.get("opportunities", [])[:15]:
+        for opp in data.get("opportunities", []):
             table.add_row(
-                str(opp["mechanism"]),
+                f"{opp['lane']}\n{opp['execution_depth_status']}"
+                + ("\nInflation lag" if opp["inflation_guard"] else ""),
                 str(opp["title"])[:64],
                 f"{opp['gross_profit_divine']:+.2f}",
+                f"{opp['profit_per_click_ex']:.2f}",
                 f"{opp['roi_pct']:+.1f}%",
                 f"{opp['profit_ex_per_10k_gold']:,.1f}",
             )
@@ -679,6 +876,40 @@ def trade_parse_cmd(
             console.print(f"  [{m['domain']}] {m['raw_text']}")
 
     _run_cli(json_output, _compute, _render)
+
+
+@trade_app.command("import-text")
+def trade_import_text_cmd(
+    positional: Annotated[str | None, typer.Argument(help="Text, path, or - for stdin.")] = None,
+    file_path: Annotated[Path | None, typer.Option("--file", "-f")] = None,
+    text: Annotated[str | None, typer.Option("--text", "-t")] = None,
+    slot: Annotated[str, typer.Option("--slot", help="Loaded PoB2 build.")] = "main",
+    json_output: JsonOpt = False,
+) -> None:
+    """Rank copied EN/CN Trade2 offers by PoB2 DPS change offline."""
+
+    def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.trade_tools import execute_import_text
+
+        raw = _read_item_input(file_path=file_path, text=text, positional=positional)
+        assert raw is not None
+        return execute_import_text(raw, slot)
+
+    def _render(data: dict[str, Any]) -> None:
+        for row in sorted(data["offers"], key=lambda r: r["rank"] or float("inf")):
+            price = row.get("price_text", "unpriced")
+            name = row.get("name") or row.get("base_type", "")
+            label = f"#{row['rank']}" if row["rank"] else "Unranked"
+            parts = [f"{label} (input {row['index']}) {name}", price]
+            for metric in ("dps", "ehp"):
+                value = row[f"{metric}_delta"]
+                change = f"{value:+,.2f}" if value is not None else "n/a"
+                parts.append(f"{metric.upper()} {change}")
+            if row["error"]:
+                parts.append(row["error"])
+            console.print(" | ".join(parts + row["warnings"]), markup=False)
+
+    _run_cli(json_output, _compute, _render, suppress_update_notice=True, prompt_realm=False)
 
 
 @trade_app.command("check")
@@ -821,11 +1052,15 @@ def trade_upgrades_cmd(
         typer.Option("--build", help="Optional PoB2 code/URL/file to load into --slot first."),
     ] = None,
     objective: Annotated[
-        str,
+        str | None,
         typer.Option(
-            "--objective", help="PoB2 ranking objective: FullDPS/dps, TotalEHP/ehp, or balanced."
+            "--objective",
+            help=(
+                "PoB2 ranking objective: FullDPS/dps, TotalEHP/ehp, or balanced "
+                "(auto-balanced for armour/jewellery)."
+            ),
         ),
-    ] = "FullDPS",
+    ] = None,
     stat: Annotated[
         list[str] | None,
         typer.Option(
@@ -833,10 +1068,20 @@ def trade_upgrades_cmd(
             help="Required item stat, e.g. 'movement speed >= 25' or '+80 to maximum Life'.",
         ),
     ] = None,
+    sort: Annotated[
+        str | None,
+        typer.Option(
+            "--sort", help="Sample by pdps_desc, dps_desc, weight_desc, ev_desc or price_asc."
+        ),
+    ] = None,
     no_pob: Annotated[
         bool,
+        typer.Option("--no-pob", help="Rank capped trade candidates by their rolls without PoB2."),
+    ] = False,
+    include_semi_finished: Annotated[
+        bool,
         typer.Option(
-            "--no-pob", help="Rank capped trade candidates by their rolls without PoB2."
+            "--include-semi-finished", help="Compare finished asks with expected crafting costs."
         ),
     ] = False,
     include_unfinished: Annotated[
@@ -852,6 +1097,16 @@ def trade_upgrades_cmd(
     limit: Annotated[
         int, typer.Option("--limit", "-n", help="Max ranked listings to return.")
     ] = 10,
+    curate: Annotated[
+        bool,
+        typer.Option(
+            "--curate/--no-curate",
+            help="Curate concise Top-K best stat/PoB-per-price picks with direct buy URLs.",
+        ),
+    ] = False,
+    top_k: Annotated[
+        int, typer.Option("--top-k", min=1, max=10, help="Number of curated picks to return.")
+    ] = 3,
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
     unique: Annotated[
         str | None,
@@ -911,9 +1166,13 @@ def trade_upgrades_cmd(
             objective=objective,
             stat_filters=stat,
             no_pob=no_pob,
+            sort=sort,
             normalize_craft_topoff=normalize_topoff,
+            include_semi_finished=include_semi_finished,
             include_unfinished=include_unfinished,
             limit=limit,
+            curate=curate,
+            top_k=top_k,
             league=league,
             unique_name=unique,
             max_level=max_level,
@@ -932,6 +1191,9 @@ def trade_upgrades_cmd(
             return
         if data.get("unfinished"):
             _render_unfinished(data["unfinished"])
+        if curate and "top_picks" in data:
+            _render_curated_picks(data, title_prefix="Curated Slot Upgrade Picks")
+            return
         if "candidates" in data:
             max_ex = data.get("max_price_exalted")
             tot_m = data["total_market_matches"]
@@ -947,6 +1209,9 @@ def trade_upgrades_cmd(
                 fee_s = f", Gold fee={lst['fee']}" if lst.get("fee") is not None else ""
                 item_lbl = f"{lst.get('item_name') or ''} {lst['base_type']}".strip()
                 topoff_s = ""
+                if plan := cand.get("finishing_plan"):
+                    steps = " + ".join([*plan["omens"], plan["lever"]])
+                    topoff_s = f" | {steps} @ {plan['expected_total_ex']:.2f} Ex expected"
                 if cand.get("top_off_applied"):
                     all_in = cand.get("effective_total_cost_exalted")
                     steps = ", ".join(cand["top_off_applied"])
@@ -1237,7 +1502,7 @@ def stash_history_cmd(league: str = DEFAULT_LEAGUE, json_output: JsonOpt = False
             )
         console.print(table)
 
-    _run_cli(json_output, lambda: stash_history(normalize_league_name(league)), _render)
+    _run_cli(json_output, lambda: stash_history(trade_league(league)), _render)
 
 
 @stash_app.command("diff")
@@ -1251,7 +1516,7 @@ def stash_diff_cmd(
 
     _run_cli(
         json_output,
-        lambda: stash_history(normalize_league_name(league), compare_to),
+        lambda: stash_history(trade_league(league), compare_to),
         lambda data: _render_stash_diff(data["diff"]),
     )
 
@@ -1367,9 +1632,11 @@ def trade_link_cmd(
         ),
     ] = None,
     category: Annotated[
-        str | None,
+        list[str] | None,
         typer.Option(
-            "--category", "-c", help="Item category or slot (e.g. ring, gloves, bow, tablet)."
+            "--category",
+            "-c",
+            help="Repeat for multiple slots. Multi-slot links default to offline.",
         ),
     ] = None,
     base_type: Annotated[
@@ -1559,6 +1826,29 @@ def trade_link_cmd(
     fractured: Annotated[
         bool | None, typer.Option("--fractured/--no-fractured", help="Filter by fractured state.")
     ] = None,
+    empty_prefix: Annotated[bool, typer.Option("--empty-prefix")] = False,
+    empty_suffix: Annotated[bool, typer.Option("--empty-suffix")] = False,
+    prefix_count: Annotated[
+        str | None, typer.Option("--prefix-count", help="Affix count, e.g. 1..1.")
+    ] = None,
+    suffix_count: Annotated[
+        str | None, typer.Option("--suffix-count", help="Affix count, e.g. 1..1.")
+    ] = None,
+    undesecrated: Annotated[bool, typer.Option("--undesecrated")] = False,
+    unsanctified: Annotated[bool, typer.Option("--unsanctified")] = False,
+    semi_finished_preset: Annotated[
+        str | None,
+        typer.Option(
+            "--semi-finished-preset",
+            help="magic_essence, exact1_alloy, open_desecrate or 3pref_battle.",
+        ),
+    ] = None,
+    include_semi_finished: Annotated[
+        bool,
+        typer.Option(
+            "--include-semi-finished", help="Compare finished asks with expected crafting costs."
+        ),
+    ] = False,
     desecrated: Annotated[
         bool | None,
         typer.Option("--desecrated/--no-desecrated", help="Filter by desecrated state."),
@@ -1622,7 +1912,7 @@ def trade_link_cmd(
         int | None, typer.Option("--min-stock", help="Minimum seller stock for bulk exchange.")
     ] = None,
     live: Annotated[
-        bool,
+        bool | None,
         typer.Option(
             "--live/--offline",
             help=(
@@ -1630,7 +1920,10 @@ def trade_link_cmd(
                 "(or --offline for instant ?q= URL)."
             ),
         ),
-    ] = True,
+    ] = None,
+    adaptive: Annotated[
+        bool, typer.Option("--adaptive", help="Aim for 10–35 buyouts with a weighted search.")
+    ] = False,
     fetch_sample: Annotated[
         int,
         typer.Option(
@@ -1654,6 +1947,16 @@ def trade_link_cmd(
             help="Stat domain for --search-stats (explicit|pseudo|fractured|enchant|any).",
         ),
     ] = "explicit",
+    curate: Annotated[
+        bool,
+        typer.Option(
+            "--curate",
+            help="Fetch and curate Top-K best stat-per-price picks with direct buy URLs.",
+        ),
+    ] = False,
+    top_k: Annotated[
+        int, typer.Option("--top-k", min=1, max=10, help="Number of curated picks to return.")
+    ] = 3,
     open_browser: Annotated[
         bool, typer.Option("--open", help="Open the generated Trade2 URL in your default browser.")
     ] = False,
@@ -1665,7 +1968,7 @@ def trade_link_cmd(
     def _compute() -> dict[str, Any]:
         import json as _json
 
-        from poe2brain.mcp_server import execute_trade_link
+        from poe2brain.mcp.trade_tools import execute_trade_link
 
         parsed_cg: list[dict[str, Any]] | None = None
         if count_group:
@@ -1695,7 +1998,9 @@ def trade_link_cmd(
             status=status,
             sort=sort,
             live=live,
+            open_browser=open_browser,
             fetch_sample=fetch_sample,
+            adaptive=adaptive,
             category=category,
             base_type=base_type,
             unique_name=unique_name,
@@ -1757,6 +2062,14 @@ def trade_link_cmd(
             corrupted=False if uncorrupted else corrupted,
             identified=identified,
             fractured=fractured,
+            empty_prefix=empty_prefix,
+            empty_suffix=empty_suffix,
+            prefix_count=prefix_count,
+            suffix_count=suffix_count,
+            undesecrated=undesecrated,
+            unsanctified=unsanctified,
+            semi_finished_preset=semi_finished_preset,
+            include_semi_finished=include_semi_finished,
             desecrated=desecrated,
             sanctified=sanctified,
             mirrored=mirrored,
@@ -1772,20 +2085,21 @@ def trade_link_cmd(
             list_presets=list_presets,
             search_stats=search_stats,
             search_domain=search_domain,
+            curate=curate,
+            top_k=top_k,
         )
-        if open_browser and data.get("trade_url"):
-            import webbrowser
-
-            url = data["trade_url"]
-            if data.get("realm") != "cn" and data.get("mode") == "search":
-                if any(g["type"] == "weight" for g in data["trade2_query"]["query"]["stats"]):
-                    url = data["prefilled_url"]
-            webbrowser.open(url)
         return data
 
     def _render(data: dict[str, Any]) -> None:
         from rich.table import Table
 
+        if "top_picks" in data or "slots" in data:
+            _render_curated_picks(data)
+            return
+        if "links" in data:
+            for link in data["links"]:
+                _render(link)
+            return
         if "presets" in data:
             table = Table(title=f"PoE2 Trade2 Link Presets ({data['count']})")
             table.add_column("Preset", style="bold cyan")
@@ -1819,6 +2133,16 @@ def trade_link_cmd(
             f"[bold cyan]PoE2 Trade2 Link[/bold cyan] ({verified_tag}) — {data['summary']}",
             markup=True,
         )
+        if trace := data.get("convergence"):
+            for step in trace["steps"]:
+                console.print(
+                    f"  Sum ≥ {step['min_weight']:g} · {step['floor_ex']:g} Ex floor"
+                    f" · {step['count']} candidates"
+                )
+            if trace["inspected"] is not None:
+                console.print(
+                    f"  {trace['eligible_count']} of {trace['inspected']} inspected listings passed"
+                )
         console.print(f"  URL: {data['trade_url']}", markup=False, soft_wrap=True)
         if (
             data.get("query_id")
@@ -1861,3 +2185,268 @@ def trade_link_cmd(
             console.print(f"  [yellow]Warning:[/yellow] {w}")
 
     _run_cli(json_output, _compute, _render)
+
+
+@trade_app.command("picks")
+def trade_picks_cmd(
+    include_semi_finished: Annotated[
+        bool,
+        typer.Option(
+            "--include-semi-finished", help="Compare finished asks with expected crafting costs."
+        ),
+    ] = False,
+    shopping_list: Annotated[
+        Path | None,
+        typer.Option(
+            "--shopping-list",
+            help="JSON array of multi-slot shopping targets to curate Top-K picks per slot.",
+        ),
+    ] = None,
+    category: Annotated[
+        list[str] | None,
+        typer.Option("--category", "-c", help="Item category or slot (repeatable for multi-slot)."),
+    ] = None,
+    base_type: Annotated[
+        str | None, typer.Option("--base", "--base-type", help="Exact PoE2 base or skill gem name.")
+    ] = None,
+    unique_name: Annotated[
+        str | None, typer.Option("--unique", help="Unique item name (e.g. 'Belly of the Beast').")
+    ] = None,
+    preset: Annotated[
+        str | None, typer.Option("--preset", "-p", help="Built-in trade search preset.")
+    ] = None,
+    rarity: Annotated[
+        str | None, typer.Option("--rarity", help="Rarity filter (rare|unique|nonunique|etc.).")
+    ] = None,
+    stat: Annotated[
+        list[str] | None,
+        typer.Option("--stat", "-s", help="Required stat constraint, e.g. 'life >= 80'."),
+    ] = None,
+    any_stat: Annotated[
+        list[str] | None, typer.Option("--any-stat", help="COUNT-group stat alternative.")
+    ] = None,
+    min_any: Annotated[
+        int | None, typer.Option("--min-any", help="Minimum matches from --any-stat.")
+    ] = None,
+    weight: Annotated[
+        list[str] | None,
+        typer.Option("--weight", "-w", help="Desired stat weight, e.g. 'total res:2', 'life:1'."),
+    ] = None,
+    exclude: Annotated[
+        list[str] | None, typer.Option("--exclude", "-x", help="Excluded stat modifier.")
+    ] = None,
+    from_build: Annotated[
+        str | None,
+        typer.Option("--from-build", "--build", help="Optional PoB2 build XML/code/path."),
+    ] = None,
+    slot: Annotated[
+        str | None,
+        typer.Option(
+            "--slot",
+            help="Target PoB2 equip slot (e.g. 'Body Armour', 'Weapon 1 Swap', 'Ring 1').",
+        ),
+    ] = None,
+    pob_objective: Annotated[
+        str | None,
+        typer.Option(
+            "--pob-objective",
+            help=(
+                "PoB2 objective: 'balanced', 'FullDPS', or 'TotalEHP' "
+                "(auto-balanced for armour/hybrid)."
+            ),
+        ),
+    ] = None,
+    min_price: Annotated[
+        str | None, typer.Option("--min-price", help="Minimum price (e.g. '5', '1d').")
+    ] = None,
+    max_price: Annotated[
+        str | None,
+        typer.Option("--max-price", "--budget", help="Maximum price cap (e.g. '50ex', '2d')."),
+    ] = None,
+    min_dps: Annotated[float | None, typer.Option("--min-dps", help="Minimum total DPS.")] = None,
+    min_pdps: Annotated[
+        float | None, typer.Option("--min-pdps", help="Minimum physical DPS.")
+    ] = None,
+    min_edps: Annotated[
+        float | None, typer.Option("--min-edps", help="Minimum elemental DPS.")
+    ] = None,
+    min_ar: Annotated[int | None, typer.Option("--min-ar", help="Minimum Armour.")] = None,
+    min_ev: Annotated[int | None, typer.Option("--min-ev", help="Minimum Evasion.")] = None,
+    min_es: Annotated[int | None, typer.Option("--min-es", help="Minimum Energy Shield.")] = None,
+    min_spirit: Annotated[int | None, typer.Option("--min-spirit", help="Minimum Spirit.")] = None,
+    min_sockets: Annotated[
+        int | None, typer.Option("--min-sockets", help="Minimum augment sockets.")
+    ] = None,
+    min_quality: Annotated[
+        int | None, typer.Option("--min-quality", help="Minimum item/gem quality %.")
+    ] = None,
+    min_ilvl: Annotated[int | None, typer.Option("--min-ilvl", help="Minimum item level.")] = None,
+    max_level: Annotated[
+        int | None,
+        typer.Option(
+            "--max-req-level", "--max-level", help="Reject items above this required level."
+        ),
+    ] = None,
+    gem_level: Annotated[int | None, typer.Option("--gem-level", help="Exact gem level.")] = None,
+    min_gem_level: Annotated[
+        int | None, typer.Option("--min-gem-level", help="Minimum gem level.")
+    ] = None,
+    gem_sockets: Annotated[
+        int | None, typer.Option("--gem-sockets", help="Exact gem support sockets.")
+    ] = None,
+    min_gem_sockets: Annotated[
+        int | None, typer.Option("--min-gem-sockets", help="Minimum gem support sockets.")
+    ] = None,
+    corrupted: Annotated[str | None, typer.Option("--corrupted", help="yes, no, or any.")] = None,
+    uncorrupted: Annotated[
+        bool, typer.Option("--uncorrupted", help="Only uncorrupted items.")
+    ] = False,
+    securable_only: Annotated[
+        bool,
+        typer.Option(
+            "--securable-only/--include-whisper",
+            help="Instant Buyout listings only by default.",
+        ),
+    ] = True,
+    build_archetype: Annotated[
+        str | None,
+        typer.Option(
+            "--build-archetype",
+            help="JSON with defence, weapon_mode, damage_type, physical_thorns and optional "
+            "fire_conversion (price_ex and socket_opportunity_cost_ex).",
+        ),
+    ] = None,
+    equipped_item: Annotated[
+        str | None,
+        typer.Option(
+            "--equipped-item",
+            help="Equipped item as JSON with panel stats or mods for weighted comparison.",
+        ),
+    ] = None,
+    allow_degraded_gems: Annotated[bool, typer.Option("--allow-degraded-gems")] = False,
+    clean_gem_price_ex: Annotated[float | None, typer.Option("--clean-gem-price-ex", min=0)] = None,
+    gcp_price_ex: Annotated[float | None, typer.Option("--gcp-price-ex", min=0)] = None,
+    exclude_mods: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--exclude-mods", help="Reject items with this whole-word mod text, e.g. 'Thorns'."
+        ),
+    ] = None,
+    exclude_bases: Annotated[
+        list[str] | None, typer.Option("--exclude-bases", help="Reject this base type.")
+    ] = None,
+    require_any_stat: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--require-any-stat",
+            help="Keep only items with at least one matching mod ('#' = any number).",
+        ),
+    ] = None,
+    zero_dead_mods: Annotated[
+        bool,
+        typer.Option("--zero-dead-mods", help="Drop rare jewels with off-archetype mods."),
+    ] = False,
+    verify_pins: Annotated[
+        bool,
+        typer.Option(
+            "--verify-pins", help="Tighten buy links until Trade2 shows exactly one match."
+        ),
+    ] = False,
+    joint_cart: Annotated[
+        bool,
+        typer.Option(
+            "--joint-cart",
+            help="Multi-slot: check the full cart in PoB2 (75% res, attributes, Spirit).",
+        ),
+    ] = False,
+    socket_budget: Annotated[
+        float | None,
+        typer.Option(
+            "--socket-budget",
+            help="Multi-slot: rank Runes/Soul Cores for open sockets at <= this Ex per unit.",
+        ),
+    ] = None,
+    top_k: Annotated[
+        int,
+        typer.Option(
+            "--top-k", "--max-picks", "-k", min=1, max=10, help="Curated Top-K picks to return."
+        ),
+    ] = 3,
+    open_browser: Annotated[
+        bool, typer.Option("--open", help="Open the #1 curated buy URL in your browser.")
+    ] = False,
+    league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
+    json_output: JsonOpt = False,
+) -> None:
+    """Curate Top-K best stat-per-price Softcore Trade picks (or a multi-slot shopping list)."""
+
+    def _compute() -> dict[str, Any]:
+        import json as _json
+
+        from poe2brain.mcp.trade_tools import execute_trade_link
+
+        if uncorrupted and corrupted is not None:
+            raise ValueError("Choose --uncorrupted or --corrupted.")
+        parsed_list: list[dict[str, Any]] | None = None
+        if shopping_list is not None:
+            raw_loaded = _json.loads(shopping_list.read_text(encoding="utf-8"))
+            if not isinstance(raw_loaded, list):
+                raise ValueError("--shopping-list must contain a JSON array of slot specs.")
+            parsed_list = raw_loaded
+
+        return dict(
+            execute_trade_link(
+                include_semi_finished=include_semi_finished,
+                shopping_list=parsed_list,
+                curate=True,
+                top_k=top_k,
+                preset=preset,
+                category=category,
+                base_type=base_type,
+                unique_name=unique_name,
+                rarity=rarity,
+                stats=list(stat) if stat else None,
+                any_stats=list(any_stat) if any_stat else None,
+                min_any_match=min_any,
+                weighted_stats=list(weight) if weight else None,
+                exclude_stats=list(exclude) if exclude else None,
+                from_build=from_build,
+                slot=slot,
+                pob_objective=pob_objective,
+                min_price=min_price,
+                max_price=max_price,
+                min_dps=min_dps,
+                min_pdps=min_pdps,
+                min_edps=min_edps,
+                min_ar=min_ar,
+                min_ev=min_ev,
+                min_es=min_es,
+                min_spirit=min_spirit,
+                min_sockets=min_sockets,
+                min_quality=min_quality,
+                min_ilvl=min_ilvl,
+                max_level=max_level,
+                gem_level=gem_level,
+                min_gem_level=min_gem_level,
+                gem_sockets=gem_sockets,
+                min_gem_sockets=min_gem_sockets,
+                corrupted=False if uncorrupted else corrupted,
+                status="securable" if securable_only else "available",
+                open_browser=open_browser,
+                league=league,
+                exclude_mods=list(exclude_mods) if exclude_mods else None,
+                build_archetype=_json.loads(build_archetype) if build_archetype else None,
+                equipped_item=_json.loads(equipped_item) if equipped_item else None,
+                allow_degraded_gems=allow_degraded_gems,
+                clean_gem_price_ex=clean_gem_price_ex,
+                gcp_price_ex=gcp_price_ex,
+                exclude_bases=list(exclude_bases) if exclude_bases else None,
+                require_any_stat=list(require_any_stat) if require_any_stat else None,
+                zero_dead_mods=zero_dead_mods,
+                verify_pins=verify_pins,
+                joint_cart=joint_cart,
+                socket_budget_ex=socket_budget,
+            )
+        )
+
+    _run_cli(json_output, _compute, _render_curated_picks)

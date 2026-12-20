@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 import math
+from collections import defaultdict
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from fractions import Fraction
 from functools import lru_cache
 from itertools import pairwise
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
-from pydantic import Field
+from pydantic import Field, computed_field
 
 from poe2brain.config import BUNDLED_DATA_DIR, DEFAULT_LEAGUE
 from poe2brain.models.common import Poe2Model
@@ -53,6 +54,31 @@ class ArbitrageMechanism(StrEnum):
     CROSS_DENOMINATION = "cross_denomination"
     DETERMINISTIC_CONVERSION = "deterministic_conversion"
     FRAGMENT_SET_ASSEMBLY = "fragment_set_assembly"
+    FINISHING = "finishing"
+    GEM_VAAL = "gem_vaal"
+
+
+Lane = Literal["light_craft", "pure_exchange"]
+
+
+class ExecutionEffort(Poe2Model):
+    """Active time assumptions per cycle, excluding passive time waiting for a sale."""
+
+    exchange_orders: float = 0
+    whispers: int = 0
+    reforges: int = 0
+    craft_clicks: float = 0
+
+    @computed_field
+    @property
+    def clicks(self) -> float:
+        # Three inputs, combine and collect, once for each bench output.
+        return 2 * self.exchange_orders + 3 * self.whispers + 5 * self.reforges + self.craft_clicks
+
+    @computed_field
+    @property
+    def seconds(self) -> float:
+        return 8 * self.exchange_orders + 45 * self.whispers + 6 * self.reforges + self.craft_clicks
 
 
 class ArbitrageTrapWarning(Poe2Model):
@@ -79,6 +105,14 @@ class OrderBookQuote(Poe2Model):
     flags: list[str] = Field(default_factory=list)
 
 
+class QuoteStock(Poe2Model):
+    """Stock and whole-fill size in the currency received on this book."""
+
+    available: int
+    units_per_cycle: int
+    listing_id: str = Field(default="", exclude=True)
+
+
 class ArbitrageOpportunity(Poe2Model):
     id: str
     title: str
@@ -95,18 +129,78 @@ class ArbitrageOpportunity(Poe2Model):
     units_traded_per_cycle: int
     gold_per_cycle_est: int
     profit_ex_per_10k_gold: float
-    min_leg_volume_divine: float
+    min_leg_volume_divine: float | None
+    leg_volumes_24h_div: dict[str, float | None] = Field(default_factory=dict)
+    quoted_stock: dict[str, QuoteStock] = Field(default_factory=dict)
     min_leg_units_traded: float = 0.0
     primary_denomination: str = "divine"
+    buy_denomination: str | None = None
+    sell_denomination: str | None = None
     steps: list[str] = Field(default_factory=list)
     risk_notes: list[str] = Field(default_factory=list)
+    execution_depth_status: Literal[
+        "raw_vwap_unverified_depth",
+        "public_stash_quotes",
+        "insufficient_stock",
+        "listing_floor_unverified_sale",
+    ] = "raw_vwap_unverified_depth"
+    inflation_guard: bool = False
+    verification_receipt: dict[str, Any] = Field(default_factory=dict)
+    effort: ExecutionEffort | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def lane(self) -> Lane:
+        if self.mechanism in (
+            ArbitrageMechanism.ORDER_BOOK_SPREAD,
+            ArbitrageMechanism.TRIANGULAR_CYCLE,
+            ArbitrageMechanism.CROSS_DENOMINATION,
+        ):
+            return "pure_exchange"
+        return "light_craft"
+
+    @computed_field
+    @property
+    def execution_effort(self) -> ExecutionEffort:
+        if self.effort is not None:
+            return self.effort
+        if self.lane == "pure_exchange":
+            return ExecutionEffort(exchange_orders=2)
+        # The 9:1 chain requires three intermediate crafts and a final craft.
+        if self.id.startswith(("reforge_", "weighted_catalyst_ev:")):
+            return ExecutionEffort(
+                exchange_orders=2, reforges=4 if self.id.startswith("reforge_emotion_chain:") else 1
+            )
+        return ExecutionEffort(
+            exchange_orders=len(self.inputs) + 1, craft_clicks=max(1, len(self.steps) - 2)
+        )
+
+    @computed_field
+    @property
+    def profit_per_click_ex(self) -> float:
+        return round(self.gross_profit_exalted / self.execution_effort.clicks, 6)
+
+    @computed_field
+    @property
+    def profit_per_click_div(self) -> float:
+        return round(self.gross_profit_divine / self.execution_effort.clicks, 8)
+
+    @computed_field
+    @property
+    def estimated_div_per_hour(self) -> float:
+        return round(3600 * self.gross_profit_divine / self.execution_effort.seconds, 4)
+
+    @computed_field
+    @property
+    def gold_fee_total(self) -> int:
+        return self.gold_per_cycle_est
 
 
 class ArbitrageScanReport(Poe2Model):
     league: str = DEFAULT_LEAGUE
     divine_exalted: float
-    chaos_exalted: float
-    chaos_per_divine: float
+    chaos_exalted: float | None
+    chaos_per_divine: float | None
     scout_divine_exalted: float | None = None
     ninja_divine_exalted: float | None = None
     numeraire_lag_pct: float | None = None
@@ -116,6 +210,11 @@ class ArbitrageScanReport(Poe2Model):
     order_books: list[OrderBookQuote] = Field(default_factory=list)
     trap_warnings: list[ArbitrageTrapWarning] = Field(default_factory=list)
     execution_rules: list[str] = Field(default_factory=list)
+    rejection_counts: dict[str, int] = Field(default_factory=dict)
+    verification_receipt: dict[str, Any] = Field(default_factory=dict)
+    inflation_guard: bool = False
+    divine_exalted_drift_24h_pct: float | None = None
+    daily_drift_available: bool = False
 
 
 class CompoundingRung(Poe2Model):
@@ -138,6 +237,7 @@ class CompoundingRung(Poe2Model):
     primary_denomination: str = "divine"
     steps: list[str] = Field(default_factory=list)
     rationale: str = ""
+    execution_depth_status: str = "raw_vwap_unverified_depth"
 
 
 class CompoundingLadderReport(Poe2Model):
@@ -181,6 +281,15 @@ def _divine_exalted(snap: _LeagueSnapshot) -> float:
 
 def _meets_volume_floor(floor: float, *volumes: float | None) -> bool:
     return all(v is not None and math.isfinite(v) and v >= floor for v in volumes)
+
+
+def leg_volumes(snap: _LeagueSnapshot, *currencies: str) -> dict[str, float | None]:
+    """Daily turnover of the assets on the route, separate from available stash stock."""
+    volumes = {}
+    for slug in currencies:
+        entry = snap.entries_by_id.get(snap.alias_to_id.get(slug, slug))
+        volumes[slug] = entry.volume_divine if entry else None
+    return volumes
 
 
 @lru_cache(maxsize=1)
@@ -313,6 +422,35 @@ def _select_clean_offer(
     return valid[0], flags
 
 
+def _offer_rate(offer: ExchangeOffer) -> Fraction:
+    return Fraction(str(offer.want_amount)) / Fraction(str(offer.have_amount))
+
+
+def _whole_trade(*offers: ExchangeOffer) -> tuple[int, ...]:
+    """Smallest input and successive fills that are whole units on every leg."""
+    quantities = [Fraction(1)]
+    for offer in offers:
+        quantities.append(quantities[-1] * _offer_rate(offer))
+    size = math.lcm(*(q.denominator for q in quantities))
+    return tuple(int(q * size) for q in quantities)
+
+
+def _stock_key(book: str, listing_id: str) -> str:
+    if not listing_id:
+        return book
+    return "/".join(sorted(book.split("/"))) + ":" + listing_id
+
+
+def _quoted_stock(*legs: tuple[ExchangeOffer, int]) -> dict[str, QuoteStock]:
+    """Each directed book uses the same top offer throughout a scan."""
+    return {
+        f"{offer.have_currency}/{offer.want_currency}": QuoteStock(
+            available=offer.stock, units_per_cycle=received, listing_id=offer.listing_id
+        )
+        for offer, received in legs
+    }
+
+
 def evaluate_chain(
     economy: EconomyService,
     trade2: Trade2Client,
@@ -323,8 +461,12 @@ def evaluate_chain(
     gold: int | None,
     live_books: bool,
     force_refresh: bool,
+    pair_volumes_24h_div: dict[str, float] | None = None,
+    min_leg_volume_div: float = 150.0,
 ) -> dict[str, Any]:
     """Quote each directed book once. Carry exact ratios through the Gold ceiling."""
+    if min_leg_volume_div < 0 or not math.isfinite(min_leg_volume_div):
+        raise ValueError("min_leg_volume_div must be finite and nonnegative")
     slugs = [normalize_market_slug(c) for c in chain]
     if len(slugs) < 2 or not all(slugs):
         raise ValueError("Provide at least two currencies.")
@@ -347,7 +489,7 @@ def evaluate_chain(
         else None
     )
     books = {}
-    used = {}
+    used: dict[str, Fraction] = defaultdict(Fraction)
     legs = []
     for a, b in pairs:
         src, dst = units[a], units[b]
@@ -367,7 +509,7 @@ def evaluate_chain(
                     offers, side="sell_base", alva_quote_per_base=src / dst, min_stock=2
                 )
                 if offer:
-                    rate = Fraction(str(offer.want_amount)) / Fraction(str(offer.have_amount))
+                    rate = _offer_rate(offer)
                     stock = offer.stock
                 else:
                     flags.append("no_clean_offer")
@@ -376,12 +518,18 @@ def evaluate_chain(
         else:
             flags.extend(f"unpriced_currency:{c}" for c in (a, b) if not _positive_rate(units[c]))
         received = amount * rate if amount is not None and rate is not None else None
+        volume = None
+        if pair_volumes_24h_div is not None:
+            volume = pair_volumes_24h_div.get(f"{a}/{b}")
+            if not _meets_volume_floor(min_leg_volume_div, volume):
+                flags.append("missing_leg_volume" if volume is None else "thin_market")
         fee = None
         if received is not None:
             fee = estimate_leg_gold(b, received, dst)
             if stock is not None:
-                used[a, b] = used.get((a, b), 0) + received
-                if used[a, b] > stock:
+                key = _stock_key(f"{a}/{b}", offer.listing_id)
+                used[key] += received / stock
+                if used[key] > 1:
                     flags.append("insufficient_stock")
         legs.append(
             {
@@ -393,6 +541,7 @@ def evaluate_chain(
                 "received": float(received) if received is not None else None,
                 "gold_cost": fee,
                 "stock": stock,
+                "volume_24h_div": volume,
                 "flags": flags,
             }
         )
@@ -440,8 +589,7 @@ def scan_live_order_books_and_triangles(
     opportunities: list[ArbitrageOpportunity] = []
     traps: list[ArbitrageTrapWarning] = []
 
-    # Directed rate map: (from_curr, to_curr) -> (to_received_per_1_from_spent, stock, account)
-    directed_rates: dict[tuple[str, str], tuple[float, int, str]] = {}
+    books: dict[tuple[str, str], ExchangeOffer] = {}
 
     currency_unit_exalted: dict[str, float] = {}
     for currency in {currency for pair in pairs for currency in pair}:
@@ -450,6 +598,8 @@ def scan_live_order_books_and_triangles(
             currency_unit_exalted[currency] = unit
 
     for base_c, quote_c in pairs:
+        volumes = leg_volumes(resolved_snap, base_c, quote_c)
+        daily_min = min(volumes.values()) if None not in volumes.values() else None
         base_unit_ex = currency_unit_exalted.get(base_c)
         quote_unit_ex = currency_unit_exalted.get(quote_c)
         alva_ref = base_unit_ex / quote_unit_ex if base_unit_ex and quote_unit_ex else None
@@ -497,7 +647,7 @@ def scan_live_order_books_and_triangles(
             best_bid = bid_offer.want_amount / bid_offer.have_amount
             bid_stock = bid_offer.stock
             bid_acct = bid_offer.account_name
-            directed_rates[(base_c, quote_c)] = (best_bid, bid_stock, bid_acct)
+            books[base_c, quote_c] = bid_offer
 
         best_ask: float | None = None
         ask_stock = 0
@@ -506,11 +656,7 @@ def scan_live_order_books_and_triangles(
             best_ask = ask_offer.have_amount / ask_offer.want_amount
             ask_stock = ask_offer.stock
             ask_acct = ask_offer.account_name
-            directed_rates[(quote_c, base_c)] = (
-                ask_offer.want_amount / ask_offer.have_amount,
-                ask_stock,
-                ask_acct,
-            )
+            books[quote_c, base_c] = ask_offer
 
         if not sell_resp.offers or not buy_resp.offers:
             flags.append("one_or_both_sides_empty_on_public_stash_exchange")
@@ -544,13 +690,14 @@ def scan_live_order_books_and_triangles(
             # Executable crossed order book (`best_bid > best_ask`)
             if crossed_pct is not None and crossed_pct > 1.5 and alva_ref:
                 assert base_unit_ex is not None and quote_unit_ex is not None
-                cost_ex = best_ask * quote_unit_ex
-                out_ex = best_bid * quote_unit_ex
+                assert ask_offer is not None and bid_offer is not None
+                spent, bought, received = _whole_trade(ask_offer, bid_offer)
+                cost_ex = spent * quote_unit_ex
+                out_ex = received * quote_unit_ex
                 prof_ex = out_ex - cost_ex
-                gold_est = estimate_leg_gold(base_c, 1.0, base_unit_ex) + estimate_leg_gold(
-                    quote_c, best_bid, quote_unit_ex
+                gold_est = estimate_leg_gold(base_c, bought, base_unit_ex) + estimate_leg_gold(
+                    quote_c, received, quote_unit_ex
                 )
-                units = int(math.ceil(best_ask)) + 1
                 min_liq_div = min(bid_stock * quote_unit_ex, ask_stock * base_unit_ex) / div_ex
                 if (
                     _positive_rate(cost_ex)
@@ -563,31 +710,39 @@ def scan_live_order_books_and_triangles(
                     opportunities.append(
                         ArbitrageOpportunity(
                             id=f"book_cross:{base_c}_{quote_c}",
+                            leg_volumes_24h_div=volumes,
+                            quoted_stock=_quoted_stock((ask_offer, bought), (bid_offer, received)),
+                            effort=ExecutionEffort(whispers=2),
+                            execution_depth_status=(
+                                "public_stash_quotes"
+                                if bid_stock >= received and ask_stock >= bought
+                                else "insufficient_stock"
+                            ),
                             title=(
                                 f"Crossed Live Exchange Book: {quote_c} -> {base_c} -> {quote_c}"
                             ),
                             mechanism=ArbitrageMechanism.ORDER_BOOK_SPREAD,
                             executable_in_hideout=True,
                             is_deterministic=True,
-                            inputs=[f"{best_ask:g}x {quote_c}"],
-                            outputs=[f"{best_bid:g}x {quote_c}"],
+                            inputs=[f"{spent}x {quote_c}"],
+                            outputs=[f"{received}x {quote_c}"],
                             input_cost_exalted=round(cost_ex, 2),
                             output_value_exalted=round(out_ex, 2),
                             gross_profit_exalted=round(prof_ex, 2),
                             gross_profit_divine=round(prof_ex / div_ex, 4),
                             roi_pct=crossed_pct,
-                            units_traded_per_cycle=units,
+                            units_traded_per_cycle=spent + bought,
                             gold_per_cycle_est=gold_est,
                             profit_ex_per_10k_gold=compute_profit_per_10k_gold(prof_ex, gold_est),
-                            min_leg_volume_divine=round(min_liq_div, 2),
+                            min_leg_volume_divine=daily_min,
                             primary_denomination=base_c,
                             steps=[
                                 (
-                                    f"Buy 1 {base_c} for {best_ask:g} {quote_c} from "
+                                    f"Buy {bought} {base_c} for {spent} {quote_c} from "
                                     f"{ask_acct} (stock {ask_stock})."
                                 ),
                                 (
-                                    f"Sell 1 {base_c} for {best_bid:g} {quote_c} to "
+                                    f"Sell {bought} {base_c} for {received} {quote_c} to "
                                     f"{bid_acct} (stock {bid_stock})."
                                 ),
                             ],
@@ -600,10 +755,12 @@ def scan_live_order_books_and_triangles(
 
         if alva_ref and best_ask is not None and best_ask < alva_ref * 0.94:
             assert base_unit_ex is not None and quote_unit_ex is not None
-            cost_ex = best_ask * quote_unit_ex
-            out_ex = base_unit_ex
+            assert ask_offer is not None
+            spent, bought = _whole_trade(ask_offer)
+            cost_ex = spent * quote_unit_ex
+            out_ex = bought * base_unit_ex
             prof_ex = out_ex - cost_ex
-            gold_est = estimate_leg_gold(quote_c, alva_ref, quote_unit_ex)
+            gold_est = estimate_leg_gold(quote_c, bought * alva_ref, quote_unit_ex)
             min_liq_div = (ask_stock * base_unit_ex) / div_ex
             if (
                 _positive_rate(cost_ex)
@@ -613,32 +770,40 @@ def scan_live_order_books_and_triangles(
                 opportunities.append(
                     ArbitrageOpportunity(
                         id=f"stash_to_alva:{base_c}_{quote_c}",
+                        leg_volumes_24h_div=volumes,
+                        quoted_stock=_quoted_stock((ask_offer, bought)),
+                        execution_depth_status=(
+                            "raw_vwap_unverified_depth"
+                            if ask_stock >= bought
+                            else "insufficient_stock"
+                        ),
+                        effort=ExecutionEffort(whispers=1, exchange_orders=1),
                         title=(
                             f"Stash-to-Alva Discount: Buy {base_c} in {quote_c} -> Sell on Alva"
                         ),
                         mechanism=ArbitrageMechanism.ORDER_BOOK_SPREAD,
                         executable_in_hideout=True,
-                        is_deterministic=True,
-                        inputs=[f"{best_ask:g}x {quote_c}"],
-                        outputs=[f"{alva_ref:.2f}x {quote_c} (via Alva)"],
+                        is_deterministic=False,
+                        inputs=[f"{spent}x {quote_c}"],
+                        outputs=[f"{bought * alva_ref:.2f}x {quote_c} (via Alva)"],
                         input_cost_exalted=round(cost_ex, 2),
                         output_value_exalted=round(out_ex, 2),
                         gross_profit_exalted=round(prof_ex, 2),
                         gross_profit_divine=round(prof_ex / div_ex, 4),
                         roi_pct=round(((out_ex / cost_ex) - 1.0) * 100.0, 2),
-                        units_traded_per_cycle=int(math.ceil(best_ask)) + 1,
+                        units_traded_per_cycle=spent + bought,
                         gold_per_cycle_est=gold_est,
                         profit_ex_per_10k_gold=compute_profit_per_10k_gold(prof_ex, gold_est),
-                        min_leg_volume_divine=round(min_liq_div, 2),
+                        min_leg_volume_divine=daily_min,
                         primary_denomination=quote_c,
                         steps=[
                             (
-                                f"Buy 1 {base_c} for {best_ask:g} {quote_c} on trade2/exchange "
+                                f"Buy {bought} {base_c} for {spent} {quote_c} on trade2/exchange "
                                 f"({ask_acct}, stock {ask_stock})."
                             ),
                             (
-                                f"Flip 1 {base_c} on Alva's Currency Exchange at "
-                                f"~{alva_ref:.2f} {quote_c}."
+                                f"Flip {bought} {base_c} on Alva's Currency Exchange at "
+                                f"~{bought * alva_ref:.2f} {quote_c}."
                             ),
                         ],
                         risk_notes=[
@@ -665,7 +830,7 @@ def scan_live_order_books_and_triangles(
             )
         )
 
-    # Evaluate 3-leg Triangular Cycles anchored on the highest-denomination currency (`1x div`)
+    # Anchor triangular cycles on the highest-denomination currency.
     currencies = sorted(
         currency_unit_exalted,
         key=currency_unit_exalted.__getitem__,
@@ -675,33 +840,39 @@ def scan_live_order_books_and_triangles(
         c0, c1, c2 = currencies[0], currencies[1], currencies[2]
         for cycle in ((c0, c1, c2), (c0, c2, c1)):
             a, b, c = cycle
-            leg1 = directed_rates.get((a, b))
-            leg2 = directed_rates.get((b, c))
-            leg3 = directed_rates.get((c, a))
+            volumes = leg_volumes(resolved_snap, a, b, c)
+            daily_min = min(volumes.values()) if None not in volumes.values() else None
+            leg1 = books.get((a, b))
+            leg2 = books.get((b, c))
+            leg3 = books.get((c, a))
             if not (leg1 and leg2 and leg3):
                 continue
-            mult = leg1[0] * leg2[0] * leg3[0]
-            roi_pct = _spread_pct(mult, 1.0)
+            start, fill_b, fill_c, end = _whole_trade(leg1, leg2, leg3)
+            stocked = leg1.stock >= fill_b and leg2.stock >= fill_c and leg3.stock >= end
+            roi_pct = _spread_pct(end / start, 1.0)
             if roi_pct is None:
                 continue
             a_unit_ex = currency_unit_exalted[a]
             b_unit_ex = currency_unit_exalted[b]
             c_unit_ex = currency_unit_exalted[c]
-            amt_b = leg1[0]
-            amt_c = amt_b * leg2[0]
-            amt_a_out = amt_c * leg3[0]
+            # Unfillable cycles are diagnostics only. Retain their per-unit comparison.
+            amt_a, amt_b, amt_c, amt_a_out = (
+                (start, fill_b, fill_c, end)
+                if stocked
+                else (1, fill_b / start, fill_c / start, end / start)
+            )
             gold_est = (
                 estimate_leg_gold(b, amt_b, b_unit_ex)
                 + estimate_leg_gold(c, amt_c, c_unit_ex)
                 + estimate_leg_gold(a, amt_a_out, a_unit_ex)
             )
-            units = 1 + int(math.ceil(amt_b)) + int(math.ceil(amt_c))
-            prof_ex = (amt_a_out - 1.0) * a_unit_ex
+            units = amt_a + math.ceil(amt_b) + math.ceil(amt_c)
+            prof_ex = (amt_a_out - amt_a) * a_unit_ex
             if roi_pct > 1.5 and prof_ex > 0:
                 min_liq_div = min(
-                    (leg1[1] * b_unit_ex) / div_ex,
-                    (leg2[1] * c_unit_ex) / div_ex,
-                    (leg3[1] * a_unit_ex) / div_ex,
+                    (leg1.stock * b_unit_ex) / div_ex,
+                    (leg2.stock * c_unit_ex) / div_ex,
+                    (leg3.stock * a_unit_ex) / div_ex,
                 )
                 if min_volume_divine > 0 and not _meets_volume_floor(
                     min_volume_divine, min_liq_div
@@ -710,13 +881,19 @@ def scan_live_order_books_and_triangles(
                 opportunities.append(
                     ArbitrageOpportunity(
                         id=f"triangle:{a}_{b}_{c}",
+                        leg_volumes_24h_div=volumes,
+                        quoted_stock=_quoted_stock((leg1, fill_b), (leg2, fill_c), (leg3, end)),
+                        effort=ExecutionEffort(whispers=3),
+                        execution_depth_status=(
+                            "public_stash_quotes" if stocked else "insufficient_stock"
+                        ),
                         title=f"Triangular Exchange Cycle: {a} -> {b} -> {c} -> {a}",
                         mechanism=ArbitrageMechanism.TRIANGULAR_CYCLE,
                         executable_in_hideout=True,
                         is_deterministic=True,
-                        inputs=[f"1x {a}"],
-                        outputs=[f"{amt_a_out:.4f}x {a}"],
-                        input_cost_exalted=round(a_unit_ex, 2),
+                        inputs=[f"{amt_a}x {a}"],
+                        outputs=[f"{amt_a_out:g}x {a}"],
+                        input_cost_exalted=round(amt_a * a_unit_ex, 2),
                         output_value_exalted=round(amt_a_out * a_unit_ex, 2),
                         gross_profit_exalted=round(prof_ex, 2),
                         gross_profit_divine=round(prof_ex / div_ex, 4),
@@ -724,12 +901,12 @@ def scan_live_order_books_and_triangles(
                         units_traded_per_cycle=units,
                         gold_per_cycle_est=gold_est,
                         profit_ex_per_10k_gold=compute_profit_per_10k_gold(prof_ex, gold_est),
-                        min_leg_volume_divine=round(min_liq_div, 2),
+                        min_leg_volume_divine=daily_min,
                         primary_denomination=a,
                         steps=[
-                            f"Leg 1: Trade 1 {a} -> {amt_b:.3f} {b} ({leg1[2]}).",
-                            f"Leg 2: Trade {amt_b:.3f} {b} -> {amt_c:.3f} {c} ({leg2[2]}).",
-                            f"Leg 3: Trade {amt_c:.3f} {c} -> {amt_a_out:.4f} {a} ({leg3[2]}).",
+                            f"Leg 1: Trade {start} {a} -> {fill_b} {b} ({leg1.account_name}).",
+                            f"Leg 2: Trade {fill_b} {b} -> {fill_c} {c} ({leg2.account_name}).",
+                            f"Leg 3: Trade {fill_c} {c} -> {end} {a} ({leg3.account_name}).",
                         ],
                         risk_notes=[
                             f"Cycle moves {units} currency units "
@@ -756,7 +933,6 @@ def scan_alva_spread_making(
     """
     resolved_snap = snap or economy._ensure_snapshot(league)
     div_ex = _divine_exalted(resolved_snap)
-    chaos_per_div = resolved_snap.rates.chaos_per_divine
 
     opportunities: list[ArbitrageOpportunity] = []
     traps: list[ArbitrageTrapWarning] = []
@@ -772,12 +948,11 @@ def scan_alva_spread_making(
             kind="gold_burn_trap",
             item_or_pair="divine/exalted",
             naive_apparent_spread_pct=2.0,
-            true_executable_spread_pct=round((ex_spread_profit / div_ex) * 100.0, 2),
             explanation=(
                 f"Flipping 1 Divine <-> {div_ex:.0f} Exalted moves ~{int(round(div_ex)) + 1} "
                 f"currency units and burns ~{ex_roundtrip_gold:,} Gold per round-trip "
                 f"(only ~{ex_per_10k:.1f} Ex per 10k Gold at a 2% spread). Flip Divine <-> "
-                f"Chaos ({chaos_per_div:.1f} units) or 5–30 Div Ritual Omens / Abyssal Bones "
+                "Chaos or 5–30 Div Ritual Omens / Abyssal Bones "
                 f"/ Refined Catalysts instead."
             ),
         )
@@ -802,17 +977,23 @@ def scan_alva_spread_making(
 
     candidates.sort(key=lambda e: e.volume_divine or 0.0, reverse=True)
     micro_candidates.sort(key=lambda e: e.volume_divine or 0.0, reverse=True)
-    selected_entries = [*candidates[:4], *micro_candidates[:4]]
+    selected_entries = [*candidates, *micro_candidates]
+    divine = resolved_snap.entries_by_id.get("divine")
+    if divine and divine.quote and _meets_volume_floor(min_volume_divine, divine.volume_divine):
+        selected_entries.append(divine)
     for entry in selected_entries:
         assert entry.quote is not None
         val_ex = entry.quote.exalted
         val_div = entry.quote.divine or (val_ex / div_ex)
-        raw_mvc = entry.max_volume_currency or "divine"
+        raw_mvc = "chaos" if entry.id == "divine" else entry.max_volume_currency or "divine"
         denom = (
             "chaos"
             if (val_div < 1.0 and raw_mvc in ("divine", "exalted"))
             else (raw_mvc if raw_mvc in ("divine", "chaos") else "chaos")
         )
+        volumes = leg_volumes(resolved_snap, entry.id, denom)
+        if min_volume_divine > 0 and not _meets_volume_floor(min_volume_divine, *volumes.values()):
+            continue
         denom_unit_ex = div_ex if denom == "divine" else resolved_snap.rates.chaos_exalted
         if not _positive_rate(denom_unit_ex):
             continue
@@ -831,10 +1012,11 @@ def scan_alva_spread_making(
         opportunities.append(
             ArbitrageOpportunity(
                 id=f"alva_mm:{entry.id}",
-                title=f"Alva Limit-Order Spread Capture: {entry.name} <-> {denom.title()}",
+                leg_volumes_24h_div=volumes,
+                title=f"Modeled Alva limit orders: {entry.name} <-> {denom.title()}",
                 mechanism=ArbitrageMechanism.ORDER_BOOK_SPREAD,
                 executable_in_hideout=True,
-                is_deterministic=True,
+                is_deterministic=False,
                 inputs=[f"~{buy_ex / denom_unit_ex:.2f}x {denom} (limit bid)"],
                 outputs=[f"~{sell_ex / denom_unit_ex:.2f}x {denom} (limit ask)"],
                 input_cost_exalted=round(buy_ex, 2),
@@ -845,7 +1027,9 @@ def scan_alva_spread_making(
                 units_traded_per_cycle=units,
                 gold_per_cycle_est=gold_est,
                 profit_ex_per_10k_gold=compute_profit_per_10k_gold(prof_ex, gold_est),
-                min_leg_volume_divine=round(entry.volume_divine or 0.0, 2),
+                min_leg_volume_divine=min(volumes.values())
+                if None not in volumes.values()
+                else None,
                 primary_denomination=denom,
                 steps=[
                     (
@@ -859,8 +1043,8 @@ def scan_alva_spread_making(
                     ),
                 ],
                 risk_notes=[
-                    f"7d trend is {entry.change_7d_pct or 0.0:+.1f}%; size inventory <= 2–3 "
-                    f"units on cooling items so mid-price drift does not eat maker spread."
+                    f"The {assumed_maker_capture_pct:g}% maker margin is assumed. "
+                    "Check available stock and integer ratios on both sides before placing orders."
                 ],
             )
         )
@@ -899,7 +1083,14 @@ def build_compounding_ladder(
 
     by_id: dict[str, ArbitrageOpportunity] = {}
     for opp in opportunities:
-        if not opp.executable_in_hideout or opp.gross_profit_exalted <= 0:
+        if (
+            not opp.executable_in_hideout
+            or opp.execution_depth_status == "insufficient_stock"
+            or any(q.available < q.units_per_cycle for q in opp.quoted_stock.values())
+            or opp.gross_profit_exalted <= 0
+            or opp.min_leg_volume_divine is None
+            or opp.inflation_guard
+        ):
             continue
         if deterministic_only and not opp.is_deterministic:
             continue
@@ -928,9 +1119,26 @@ def build_compounding_ladder(
             f"starting {starting_exalted:.0f} Ex."
         )
 
+    # A triangle, a crossed book and a stash-to-Alva flip can draw on the same quote.
+    # Reversed books express stock in different currencies. Charge the fraction
+    # of the listing consumed, including repeated legs within one cycle.
+    consumed: dict[str, Fraction] = defaultdict(Fraction)
+    usage = {}
+    for opp in all_opps:
+        shares: dict[str, Fraction] = defaultdict(Fraction)
+        for book, leg in opp.quoted_stock.items():
+            key = _stock_key(book, leg.listing_id)
+            shares[key] += Fraction(leg.units_per_cycle, leg.available)
+        usage[opp.id] = shares
+
     def _max_sustainable_cycles(opp: ArbitrageOpportunity) -> int:
         vol_ex = max(opp.min_leg_volume_divine * div_ex, opp.input_cost_exalted * 4.0)
-        return max(3, min(40, int(math.ceil((vol_ex * 0.45) / max(1.0, opp.input_cost_exalted)))))
+        cap = max(3, min(40, math.ceil((vol_ex * 0.45) / max(1.0, opp.input_cost_exalted))))
+        for key, share in usage[opp.id].items():
+            cap = min(cap, (1 - consumed[key]) // share)
+        return cap
+
+    all_opps = [o for o in all_opps if _max_sustainable_cycles(o) > 0]
 
     def _min_bankroll_multiple(opp: ArbitrageOpportunity) -> float:
         if opp.is_deterministic:
@@ -951,6 +1159,7 @@ def build_compounding_ladder(
         gold_factor = min(2.5, gold_eff_ratio**1.35)
         return (
             (opp.gross_profit_exalted * 0.55 + opp.profit_ex_per_10k_gold * 0.45)
+            / opp.execution_effort.clicks
             * max(0.30, liq_weight)
             * det_mult
             * max(0.01, gold_factor)
@@ -1020,7 +1229,12 @@ def build_compounding_ladder(
         )
         max_gold_cycles = max(1, gold_cap_for_rung // max(1, chosen.gold_per_cycle_est))
         liq_cap = _max_sustainable_cycles(chosen)
-        cycles = max(1, min(cycles_to_goal, max_gold_cycles, liq_cap))
+        cycles = min(cycles_to_goal, max_gold_cycles, liq_cap)
+        for key, share in usage[chosen.id].items():
+            consumed[key] += cycles * share
+        if chosen.quoted_stock:
+            # The rotation fallback may revisit an earlier rung, but never an empty book.
+            all_opps = [o for o in all_opps if _max_sustainable_cycles(o) > 0]
 
         start_ex = cur_ex
         gold_used = cycles * chosen.gold_per_cycle_est
@@ -1029,15 +1243,17 @@ def build_compounding_ladder(
         rem_gold -= gold_used
         exhausted_ids.add(chosen.id)
 
-        unlocked_note = (
-            f"reaches {target_divine:.1f} Div goal!"
-            if cur_ex >= target_ex
-            else f"unlocks next capital tier (~{cur_ex / div_ex:.2f} Div bankroll)."
-        )
+        if cur_ex >= target_ex:
+            unlocked_note = f"reaches {target_divine:.1f} Div goal!"
+        elif chosen.quoted_stock and _max_sustainable_cycles(chosen) == 0:
+            unlocked_note = "uses all available whole fills. Refresh quotes before repeating."
+        else:
+            unlocked_note = f"unlocks next capital tier (~{cur_ex / div_ex:.2f} Div bankroll)."
         rungs.append(
             CompoundingRung(
                 rung_index=len(rungs) + 1,
                 opportunity_id=chosen.id,
+                execution_depth_status=chosen.execution_depth_status,
                 title=chosen.title,
                 mechanism=chosen.mechanism,
                 is_deterministic=chosen.is_deterministic,

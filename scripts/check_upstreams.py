@@ -186,7 +186,10 @@ def check_upstreams(
         ee2_latest_sha and ee2_pinned and ee2_latest_sha.lower() != ee2_pinned.lower()
     )
     repoe_dt = _parse_iso(repoe_date)
-    repoe_changed = bool(repoe_dt and db_generated_dt and repoe_dt > db_generated_dt)
+    # Direct client refreshes never consume RePoE or advance the client's extraction
+    # timestamp. Keep the upstream revision visible without triggering empty rebuilds.
+    uses_repoe = db_meta.get("source_pipeline") != "direct-datc64"
+    repoe_changed = bool(uses_repoe and repoe_dt and db_generated_dt and repoe_dt > db_generated_dt)
     ggg_tree_dt = _parse_iso(ggg_tree_date)
     ggg_tree_changed = bool(ggg_tree_dt and db_generated_dt and ggg_tree_dt > db_generated_dt)
     league_changed = active_league.lower() != DEFAULT_LEAGUE.lower()
@@ -250,7 +253,8 @@ def check_upstreams(
             "repoe": {
                 "latest_sha": repoe_latest_sha,
                 "latest_date": repoe_date,
-                "db_generated_at": db_meta.get("generated_at"),
+                "db_generated_at": db_meta.get("generated_at") if uses_repoe else None,
+                "used_by_build": uses_repoe,
                 "changed": repoe_changed,
             },
             "ggg_skilltree": {
@@ -349,8 +353,8 @@ def apply_upstream_updates(
     detected_lg = str(report.get("detected_active_league") or "").strip()
     if apply_league and detected_lg and detected_lg != DEFAULT_LEAGUE:
         cfg_text = re.sub(
-            r'DEFAULT_LEAGUE:\s*str\s*=\s*os\.environ\.get\("POE2BRAIN_LEAGUE",\s*"[^"]+"\)',
-            f'DEFAULT_LEAGUE: str = os.environ.get("POE2BRAIN_LEAGUE", "{detected_lg}")',
+            r'CURRENT_LEAGUE\s*=\s*"[^"]+"',
+            f'CURRENT_LEAGUE = "{detected_lg}"',
             cfg_text,
             count=1,
         )
@@ -424,6 +428,7 @@ def format_upstream_markdown(report: dict[str, Any]) -> str:
     pob = report["upstreams"]["pob2"]
     ee2 = report["upstreams"]["ee2"]
     repoe = report["upstreams"]["repoe"]
+    repoe_note = "RePoE2 datamine" if repoe["used_by_build"] else "Informational (direct-datc64)"
     drift = "DRIFT DETECTED" if report["drift_detected"] else "UP TO DATE"
 
     lines = [
@@ -442,7 +447,7 @@ def format_upstream_markdown(report: dict[str, Any]) -> str:
         (
             f"| `repoe-fork/poe2` | `{repoe['db_generated_at'] or 'n/a'}` | "
             f"`{repoe['latest_sha'][:10]}` (`{repoe['latest_date']}`) | "
-            f"`{repoe['changed']}` | RePoE2 datamine |"
+            f"`{repoe['changed']}` | {repoe_note} |"
         ),
         (
             f"| `Exiled-Exchange-2` | `{ee2['pinned_sha'][:10]}` | `{ee2['latest_sha'][:10]}` | "

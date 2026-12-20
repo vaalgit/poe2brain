@@ -3,7 +3,66 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Literal
+
+
+def decode_pob2_code_to_xml(code_or_xml: str) -> str:
+    """Decode a URL-safe PoB2 share code or pass through raw build XML."""
+    import base64
+    import zlib
+
+    trimmed = code_or_xml.strip()
+    if not trimmed:
+        raise ValueError("Empty PoB2 build input")
+    if trimmed.startswith("<") or "<PathOfBuilding" in trimmed[:500]:
+        return trimmed
+    compact = "".join(trimmed.split())
+    padded = compact + "=" * ((4 - len(compact) % 4) % 4)
+    try:
+        compressed = base64.urlsafe_b64decode(padded)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid base64 PoB2 share code: {exc}") from exc
+    try:
+        xml_bytes = zlib.decompress(compressed, zlib.MAX_WBITS | 32)
+    except zlib.error:
+        try:
+            xml_bytes = zlib.decompress(compressed, -zlib.MAX_WBITS)
+        except zlib.error as exc:
+            raise ValueError(f"Invalid zlib/gzip stream in PoB2 share code: {exc}") from exc
+    return xml_bytes.decode("utf-8")
+
+
+def normalize_build_text(text: str) -> str:
+    """Keep GGG character JSON intact and normalize PoB2 XML or a share code."""
+    from poe2brain.pob.poe2db_export import normalize_export_item_modifiers
+
+    text = text.strip()
+    if text.startswith("{"):
+        return text
+    return normalize_export_item_modifiers(decode_pob2_code_to_xml(text))
+
+
+def resolve_build_input(source: str | Path) -> tuple[str, str | None]:
+    """Resolve local inputs to XML or JSON. Leave remote URLs to the service HTTP client."""
+    from poe2brain.pob.local_sync import build_input_file, looks_like_build_file_path
+
+    if isinstance(source, Path):
+        if not source.is_file():
+            raise FileNotFoundError(f"Build file does not exist: {source}")
+        path = source
+    else:
+        raw = source.strip()
+        if not raw:
+            raise ValueError("Build source cannot be empty")
+        if raw.lower().startswith(("https://", "http://")):
+            return raw, None
+        path = build_input_file(raw)
+        if path is None:
+            if looks_like_build_file_path(raw):
+                raise FileNotFoundError(f"Build file not found: {raw}")
+            return normalize_build_text(raw), None
+    return normalize_build_text(path.read_text(encoding="utf-8")), path.stem
 
 
 def normalize_pob_objective(objective: str) -> Literal["FullDPS", "TotalEHP", "balanced"]:

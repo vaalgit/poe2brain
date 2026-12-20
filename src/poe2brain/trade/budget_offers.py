@@ -9,7 +9,6 @@ from itertools import combinations, islice, product, zip_longest
 from math import prod
 from typing import Any
 
-from poe2brain.config import CN_MARKET_URL
 from poe2brain.pob.budget import (
     MAX_BUDGET_COMBINATIONS,
     MAX_BUDGET_SLOTS,
@@ -26,11 +25,6 @@ from poe2brain.trade.upgrade_queries import (
     compare_unfinished_upgrades,
     search_upgrade_listings,
     targeted_upgrade_queries,
-)
-
-CN_PLAN_HINT = (
-    f"请在国服市集 {CN_MARKET_URL} 获取装备与崇高价格，"
-    "然后用 poe2 trade plan --offers 或 poe2_plan_upgrades 的 offers 在本地计算。"
 )
 
 

@@ -115,6 +115,20 @@ def test_omen_rules_follow_ggg_descriptions(catalog: PoolCatalog) -> None:
         assert parse_omen_rule(catalog.resolve_lever(removed_omen, allow_legacy=True)) is None
 
 
+def test_waystone_bone_is_legacy_only(catalog: PoolCatalog) -> None:
+    from poe2brain.filters.sections import HIGHLIGHT_055_CANDIDATES
+
+    with pytest.raises(RemovedLeverError, match="Preserved Vertebrae"):
+        catalog.resolve_lever("preserved_vertebrae")
+    legacy = catalog.resolve_lever("Preserved Vertebrae", allow_legacy=True)
+    assert not legacy.is_active_drop_in_patch
+    assert legacy.name not in HIGHLIGHT_055_CANDIDATES
+    with ModPoolEngine() as engine:
+        bones = engine.kernel.operators_of_kind(OperatorKind.DESECRATION_BONE)
+        assert legacy.lever_id not in {op.lever.lever_id for op in bones}
+        assert any(op.lever.lever_id == "preserved_cranium" for op in bones)
+
+
 def test_reworded_or_new_omen_is_parsed_without_code_changes() -> None:
     lever = _Lever(
         lever_id="omen_of_future_exaltation",

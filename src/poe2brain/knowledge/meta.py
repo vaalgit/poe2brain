@@ -197,6 +197,8 @@ class AscendancyShareEntry(Poe2Model):
     share_pct: float
     character_count: int
     trend: int = 0
+    lv90_share_pct: float | None = None
+    lv90_to_all_ratio: float | None = None
 
 
 class ClassShareEntry(Poe2Model):
@@ -246,6 +248,8 @@ class AscendancyTierEntry(Poe2Model):
     tier: Literal["S", "A", "B", "C"]
     composite_score: float
     sc_share_pct: float = 0.0
+    sc_lv90_share_pct: float | None = None
+    lv90_to_all_ratio: float | None = None
     hc_share_pct: float = 0.0
     ssf_share_pct: float = 0.0
     hcssf_share_pct: float = 0.0
@@ -328,6 +332,39 @@ def _mode_for_league_name(
     if low.startswith("ssf "):
         return "ssf"
     return "sc_trade"
+
+
+def compute_ascendancy_cohort_shares(
+    *,
+    asc_counts: Mapping[str, int],
+    sampled_total: int,
+    lv90_asc_counts: Mapping[str, int],
+    lv90_total: int,
+    asc_to_class: Mapping[str, str],
+) -> list[AscendancyShareEntry]:
+    """Compute all-character and level-90+ ascendancy shares using the same population rule.
+
+    Both denominators count every sampled character in their cohort (including unascended
+    characters), while numerators count only characters with named ascendancies. When no
+    level-90+ characters are present (`lv90_total <= 0`), `lv90_share_pct` stays `None`.
+    """
+    denom = max(1, int(sampled_total))
+    lv90_denom = int(lv90_total)
+    return [
+        AscendancyShareEntry(
+            ascendancy_name=asc,
+            class_name=asc_to_class[asc],
+            share_pct=round((cnt / denom) * 100.0, 2),
+            lv90_share_pct=(
+                round((lv90_asc_counts.get(asc, 0) / lv90_denom) * 100.0, 2)
+                if lv90_denom > 0
+                else None
+            ),
+            character_count=cnt,
+            trend=0,
+        )
+        for asc, cnt in sorted(asc_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
 
 
 class MetaService:
@@ -1076,17 +1113,19 @@ class MetaService:
 
         sampled = len(parsed_rows)
         total_chars = int(raw.get("total") or sampled)
+        lv90_rows = [r for r in parsed_rows if r.level >= 90]
+        lv90_counts: dict[str, int] = defaultdict(int)
+        for r in lv90_rows:
+            if r.ascendancy_name:
+                lv90_counts[str(r.ascendancy_name)] += 1
 
-        asc_shares = [
-            AscendancyShareEntry(
-                ascendancy_name=asc,
-                class_name=self._asc_to_class[asc],
-                share_pct=round((cnt / sampled) * 100.0, 2),
-                character_count=cnt,
-                trend=0,
-            )
-            for asc, cnt in sorted(asc_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        ]
+        asc_shares = compute_ascendancy_cohort_shares(
+            asc_counts=asc_counts,
+            sampled_total=sampled,
+            lv90_asc_counts=lv90_counts,
+            lv90_total=len(lv90_rows),
+            asc_to_class=self._asc_to_class,
+        )
         cls_shares = [
             ClassShareEntry(
                 class_name=cls_nm,
@@ -1318,6 +1357,8 @@ class MetaService:
     def _compute_ascendancy_rankings(
         self,
         mode_map: Mapping[str, LadderModeSnapshot],
+        *,
+        lv90_shares: Mapping[str, float] | None = None,
     ) -> list[AscendancyTierEntry]:
         self._ensure_tree_loaded()
 
@@ -1332,28 +1373,67 @@ class MetaService:
         ssf_map = _share_lookup("ssf")
         hcssf_map = _share_lookup("hc_ssf")
 
+        # Resolve Softcore Trade 90+ share % when provided explicitly or computed on
+        # full-population `sc_trade` snapshot entries (never from truncated 10-row `xp_leaders`).
+        resolved_lv90: dict[str, float] = (
+            {str(k): float(v) for k, v in lv90_shares.items()} if lv90_shares else {}
+        )
+        lv90_complete = bool(
+            lv90_shares
+            and all(asc in resolved_lv90 for asc in self._asc_details_by_name)
+        )
+        sc_snap = mode_map.get("sc_trade")
+        if sc_snap is not None and not resolved_lv90:
+            entries_with_lv90 = [
+                entry
+                for entry in sc_snap.ascendancy_shares
+                if entry.lv90_share_pct is not None
+            ]
+            if entries_with_lv90:
+                for entry in entries_with_lv90:
+                    resolved_lv90[entry.ascendancy_name] = float(entry.lv90_share_pct)  # type: ignore[arg-type]
+                if len(entries_with_lv90) == len(sc_snap.ascendancy_shares):
+                    lv90_complete = True
+
         scored_entries: list[tuple[float, str, dict[str, Any]]] = []
         for asc_name, detail in self._asc_details_by_name.items():
             sc_pct = sc_map.get(asc_name, 0.0)
             hc_pct = hc_map.get(asc_name, 0.0)
             ssf_pct = ssf_map.get(asc_name, 0.0)
             hcssf_pct = hcssf_map.get(asc_name, 0.0)
+            if resolved_lv90:
+                sc_lv90_pct = resolved_lv90.get(
+                    asc_name, 0.0 if lv90_complete else None
+                )
+            else:
+                sc_lv90_pct = None
+            lv90_ratio = (
+                round(sc_lv90_pct / max(sc_pct, 0.25), 2)
+                if (sc_lv90_pct is not None and (sc_pct > 0.0 or sc_lv90_pct > 0.0))
+                else None
+            )
 
             prof = _ASCENDANCY_PROFILES.get(asc_name, {})
             boss_base = float(prof.get("boss_bonus", 7.8))
             map_base = float(prof.get("map_bonus", 7.8))
 
-            # Log-damped ladder share components + mechanical breadth across SC, HC, and SSF
-            sc_pts = min(38.0, sc_pct * 2.1 if sc_pct <= 12.0 else 25.2 + (sc_pct - 12.0) * 0.64)
-            hc_pts = min(24.0, hc_pct * 1.45)
-            ssf_pts = min(18.0, (ssf_pct * 0.95) + (hcssf_pct * 0.45))
+            # Pure Softcore Trade composite (0% HC/SSF weight): SC share + 90+/All climb ratio
+            sc_pts = min(56.0, sc_pct * 3.1 if sc_pct <= 12.0 else 37.2 + (sc_pct - 12.0) * 0.95)
+            climb_pts = 0.0
+            if sc_lv90_pct is not None and lv90_ratio is not None:
+                if lv90_ratio >= 1.0:
+                    climb_pts = min(26.0, (lv90_ratio - 1.0) * 6.5) + min(
+                        18.0, sc_lv90_pct * 0.95
+                    )
+                else:
+                    climb_pts = max(-18.0, (lv90_ratio - 1.0) * 20.0)
             mech_pts = (boss_base + map_base) * 1.05
-            composite = round(sc_pts + hc_pts + ssf_pts + mech_pts, 2)
+            composite = round(max(0.0, sc_pts + climb_pts + mech_pts), 2)
 
             hc_score = hc_pct * 1.5 + hcssf_pct * 0.8 + (boss_base - 7.5) * 3.0
             ssf_score = ssf_pct * 1.6 + hcssf_pct * 0.7 + (map_base - 7.5) * 2.5
-            boss_score = boss_base * 10.0 + min(12.0, sc_pct * 0.5 + hc_pct * 0.4)
-            map_score = map_base * 10.0 + min(12.0, sc_pct * 0.6 + ssf_pct * 0.3)
+            boss_score = boss_base * 10.0 + min(12.0, sc_pct * 0.75)
+            map_score = map_base * 10.0 + min(12.0, sc_pct * 0.85)
 
             scored_entries.append(
                 (
@@ -1362,6 +1442,8 @@ class MetaService:
                     {
                         "detail": detail,
                         "sc_pct": sc_pct,
+                        "sc_lv90_pct": round(sc_lv90_pct, 2) if sc_lv90_pct is not None else None,
+                        "lv90_ratio": lv90_ratio,
                         "hc_pct": hc_pct,
                         "ssf_pct": ssf_pct,
                         "hcssf_pct": hcssf_pct,
@@ -1387,6 +1469,8 @@ class MetaService:
                     tier=overall_tier,
                     composite_score=comp_score,
                     sc_share_pct=round(meta["sc_pct"], 2),
+                    sc_lv90_share_pct=meta["sc_lv90_pct"],
+                    lv90_to_all_ratio=meta["lv90_ratio"],
                     hc_share_pct=round(meta["hc_pct"], 2),
                     ssf_share_pct=round(meta["ssf_pct"], 2),
                     hcssf_share_pct=round(meta["hcssf_pct"], 2),

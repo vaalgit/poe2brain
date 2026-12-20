@@ -62,6 +62,8 @@ from poe2brain.pob.slot_state import (
 )
 
 if TYPE_CHECKING:
+    from mcp.server.fastmcp.tools import Tool
+
     from poe2brain.crafting import (
         CraftingPlanner,
         CraftProfitScanner,
@@ -78,13 +80,14 @@ if TYPE_CHECKING:
         TradeAdvisor,
     )
 
-_MCP_TOOL_REGISTRY: list[Callable[..., Any]] = []
 _MCP_SERVERS: dict[str, Any] = {}
 
 
-def _mcp_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
-    _MCP_TOOL_REGISTRY.append(fn)
-    return fn
+@functools.cache
+def full_registry() -> list[Callable[..., Any]]:
+    from poe2brain.mcp.catalog import TOOL_MODULES, handler
+
+    return [handler(name) for name in TOOL_MODULES]
 
 
 def _compact_mcp_tool_schema(node: Any) -> Any:
@@ -106,6 +109,8 @@ def _compact_mcp_tool_schema(node: Any) -> Any:
             if k == "title":
                 continue
             if k == "default" and (v is None or v is False or v in (DEFAULT_LEAGUE, "main")):
+                continue
+            if k == "items" and v == {}:
                 continue
             if k == "additionalProperties" and v is True:
                 continue
@@ -205,28 +210,48 @@ def _wrap_mcp_wire(fn: Callable[..., Any]) -> Callable[..., Any]:
     return _wire
 
 
-def get_mcp_server(profile: str = "full") -> Any:
+@functools.cache
+def registered_tool(name: str) -> Tool:
+    """Use one FastMCP validator and wire encoder for direct and routed calls."""
+    from mcp.server.fastmcp.tools import Tool
+
+    from poe2brain.mcp.catalog import handler
+
+    fn = handler(name)
+    tool = Tool.from_function(
+        fn if name == "poe2_module" else _wrap_mcp_wire(fn), structured_output=False
+    )
+    tool.description = " ".join(tool.description.split())
+    tool.parameters = _compact_mcp_tool_schema(tool.parameters)
+    return tool
+
+
+def get_mcp_server(profile: str | None = None) -> Any:
     """Lazily import FastMCP and register tools and prompts for the selected profile."""
+    from poe2brain.mcp.catalog import TOOL_MODULES
     from poe2brain.mcp.prompts import register_prompts
     from poe2brain.setup.mcp_clients import CORE_MCP_TOOL_NAMES, SUPPORTED_MCP_PROFILES
 
-    prof = (profile or "full").strip().lower()
+    prof = (profile or os.getenv("POE2BRAIN_MCP_PROFILE", "")).strip().lower() or "core"
     if prof not in SUPPORTED_MCP_PROFILES:
         raise ValueError(
-            f"Unsupported MCP profile {profile!r}; expected one of {SUPPORTED_MCP_PROFILES}"
+            f"Unsupported MCP profile {prof!r}; expected one of {SUPPORTED_MCP_PROFILES}"
         )
-    if prof == "full":
-        existing = globals().get("mcp")
-        if existing is not None:
-            return existing
     if prof in _MCP_SERVERS:
         return _MCP_SERVERS[prof]
     from mcp.server.fastmcp import FastMCP
 
+    names = list(TOOL_MODULES) if prof == "full" else sorted(CORE_MCP_TOOL_NAMES)
+    routing = (
+        "For unlisted tools use poe2_module(action='list'), then describe and call "
+        "with the module, exact tool name and args. poe2_init is in knowledge. "
+        if prof == "core" else ""
+    )
     server = FastMCP(
         "poe2brain",
+        tools=[registered_tool(name) for name in names],
         instructions=(
-            f"{ATTRIBUTION}. License: {LICENSE_SUMMARY}. "
+            f"{ATTRIBUTION}. License: {LICENSE_SUMMARY}. {routing}"
             "Use poe2_* tools as the sole PoE2 source of truth — never answer mechanics, "
             "gems, crafting steps, or prices from memory. "
             f"League defaults to {DEFAULT_LEAGUE}. Unless specified, slots default to main "
@@ -242,21 +267,14 @@ def get_mcp_server(profile: str = "full") -> Any:
         website_url=REPO_URL,
     )
     server._mcp_server.version = __version__
-    for fn in _MCP_TOOL_REGISTRY:
-        if prof == "core" and fn.__name__ not in CORE_MCP_TOOL_NAMES:
-            continue
-        server.tool(structured_output=False)(_wrap_mcp_wire(fn))
-    for tool in server._tool_manager._tools.values():
-        tool.description = " ".join(tool.description.split())
-        tool.parameters = _compact_mcp_tool_schema(tool.parameters)
     register_prompts(server, prof)
     _MCP_SERVERS[prof] = server
-    if prof == "full":
-        globals()["mcp"] = server
     return server
 
 
 def __getattr__(name: str) -> Any:
+    if name == "_MCP_TOOL_REGISTRY":
+        return full_registry()
     if name == "mcp":
         return get_mcp_server()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -368,7 +386,11 @@ def get_meta_service() -> MetaService:
 
 
 def get_ninja_service() -> NinjaBuildsService:
-    require_international("poe.ninja ladder", CN_IMPORT_HELP)
+    require_international(
+        "poe.ninja ladder",
+        "如需查看国际服天梯，可临时设置环境变量 POE2_REALM=international。"
+        f"如需导入国服角色，请{CN_IMPORT_HELP}",
+    )
     global _NINJA_SVC
     b_svc = get_build_service()
     m_svc = get_meta_service()
@@ -509,6 +531,7 @@ def format_domain_error(
     from poe2brain.crafting.pool import RemovedLeverError
     from poe2brain.http import (
         BrowserVerificationRequired,
+        TradeRateLimited,
         open_browser_handoff,
         should_auto_open_browser,
     )
@@ -552,6 +575,14 @@ def format_domain_error(
             "error": str(exc),
             "hint": exc.hint,
         }
+        if exc.trade_url:
+            payload.update(
+                league=exc.league,
+                browser_url=exc.trade_url,
+                trade_url=exc.trade_url,
+                prefilled_url=exc.trade_url,
+                verified=False,
+            )
     elif isinstance(exc, SocketedItemTextRequired):
         payload = {
             "ok": False,
@@ -575,32 +606,79 @@ def format_domain_error(
             ),
         }
     elif isinstance(exc, Pob2BridgeError):
+        msg_low = str(exc).lower()
+        xml_tokens = ("no element found", "invalid pob2 xml", "not well-formed", "syntax error")
+        if any(tok in msg_low for tok in xml_tokens):
+            pob_hint = (
+                "Check that the build XML / share code is complete and well-formed "
+                "(<PathOfBuilding2> root), or re-export from Path of Building 2."
+            )
+        else:
+            pob_hint = (
+                "Check build share code or item base name (avoid PoE1 or 0.1 'Expert ' bases) "
+                "or run 'poe2 bootstrap pob2' if the PoB2 runtime is missing."
+            )
         payload = {
             "ok": False,
             "error": str(exc),
             "error_type": "Pob2BridgeError",
-            "hint": (
-                "Check build share code or item base name (avoid PoE1 or 0.1 'Expert ' bases) "
-                "or run './scripts/bootstrap_pob2.sh' if the PoB2 runtime is missing."
-            ),
+            "hint": pob_hint,
+        }
+    elif isinstance(exc, FileNotFoundError):
+        payload = {
+            "ok": False,
+            "error": str(exc),
+            "error_type": "FileNotFoundError",
+            "hint": "Verify the file path exists and is readable.",
         }
     elif isinstance(exc, LookupError) and not isinstance(exc, KeyError):
         msg_low = str(exc).lower()
-        hint = (
-            "Use 'poe2 ninja search' / poe2_ninja_search() or "
-            "'poe2 ninja snapshots' / poe2_ninja_snapshots() to verify account tag "
-            "(Account-1234), character name, and overview snapshot."
-            if ("poe.ninja" in msg_low or "overview" in msg_low)
-            else (
+        if "poe.ninja" in msg_low or "overview" in msg_low:
+            hint = (
+                "Use 'poe2 ninja search' / poe2_ninja_search() or "
+                "'poe2 ninja snapshots' / poe2_ninja_snapshots() to verify account tag "
+                "(Account-1234), character name, and overview snapshot."
+            )
+        elif "ascendancy" in msg_low or "class" in msg_low:
+            hint = (
                 "Run 'poe2 wiki ascendancy' / poe2_inspect_ascendancy() with no arguments to list "
                 "all playable PoE2 classes and Ascendancies."
             )
-        )
+        elif "boss" in msg_low:
+            hint = "Run 'poe2 wiki boss' with no arguments to list all PoE2 pinnacle bosses."
+        elif "anoint" in msg_low or "notable" in msg_low:
+            hint = (
+                "Use 'poe2 wiki search <query>' to find the exact Notable name, "
+                "or pass 3 Liquid Emotions via --emotions 'E1,E2,E3'."
+            )
+        elif "gem" in msg_low or "unique" in msg_low or "base" in msg_low:
+            hint = "Run 'poe2 wiki search <query>' to search live PoE2 gems, uniques, and bases."
+        else:
+            hint = "Run 'poe2 wiki search <query>' to locate matching PoE2 entities."
         payload = {
             "ok": False,
             "error": str(exc),
             "error_type": type(exc).__name__,
             "hint": hint,
+        }
+    elif isinstance(exc, KeyError):
+        clean_msg = (
+            exc.args[0]
+            if len(exc.args) == 1 and isinstance(exc.args[0], str)
+            else str(exc)
+        )
+        payload = {
+            "ok": False,
+            "error": clean_msg,
+            "error_type": "KeyError",
+            "hint": "Verify input parameters against 'poe2 wiki' or SKILL.md.",
+        }
+    elif isinstance(exc, TradeRateLimited):
+        payload = {
+            "ok": False,
+            "error": str(exc),
+            "error_type": type(exc).__name__,
+            "retry_after_seconds": exc.retry_after,
         }
     elif isinstance(exc, httpx.HTTPError):
         payload = {
@@ -950,7 +1028,8 @@ def _start_mcp_background_updater() -> threading.Thread | None:
 def main(argv: list[str] | None = None) -> None:
     import argparse
 
-    from poe2brain.setup.mcp_clients import CORE_MCP_TOOL_NAMES
+    from poe2brain.mcp.catalog import TOOL_MODULES
+    from poe2brain.setup.mcp_clients import CORE_MCP_TOOL_NAMES, SUPPORTED_MCP_PROFILES
 
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -958,16 +1037,15 @@ def main(argv: list[str] | None = None) -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (OSError, ValueError, AttributeError):
                 pass
-    full_count = len(_MCP_TOOL_REGISTRY)
+    full_count = len(TOOL_MODULES)
     core_count = len(CORE_MCP_TOOL_NAMES)
     parser = argparse.ArgumentParser(prog="poe2brain-mcp")
     parser.add_argument(
         "--profile",
-        choices=("full", "core"),
-        default=os.environ.get("POE2BRAIN_MCP_PROFILE", "full").strip().lower() or "full",
+        choices=SUPPORTED_MCP_PROFILES,
         help=(
             f"MCP tool profile: 'full' (all {full_count} tools) or 'core' "
-            f"({core_count} core tools for DeepSeek/Qwen/small models)."
+            f"({core_count} core tools, default). Overrides POE2BRAIN_MCP_PROFILE."
         ),
     )
     parsed = parser.parse_args(argv)

@@ -295,8 +295,9 @@ def test_untagged_item_still_gets_alloy(engine: ModPoolEngine) -> None:
 
 @pytest.mark.parametrize("tag", ["(已工藝)", "（已工藝）", "(已工艺)", "（工藝）"])
 def test_zh_crafted_tag_normalized(tag: str) -> None:
-    out = normalize_zh_item_clipboard(f"+128 最大生命 {tag}")
-    assert "(crafted)" in out
+    header = "稀有度: 稀有\n苦痛之扣\n皮革腰帶\n--------\n"
+    out = normalize_zh_item_clipboard(f"{header}+128 最大生命 {tag}")
+    assert out.endswith("+128 to maximum Life (crafted)")
     assert tag not in out
 
 

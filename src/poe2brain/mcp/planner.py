@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from poe2brain.knowledge.db import GamedataDB
-from poe2brain.mcp.common import _MCP_TOOL_REGISTRY
+from poe2brain.mcp.catalog import handler
 from poe2brain.pob.slots import normalize_slot_name
 
 # Specific tasks take precedence over general references to builds or DPS.
@@ -58,11 +58,10 @@ def execute_plan(question: str) -> dict[str, Any]:
         (key for key, pattern in _INTENTS.items() if re.search(pattern, question, re.I)),
         "knowledge",
     )
-    tools = {fn.__name__: fn for fn in _MCP_TOOL_REGISTRY}
     steps = []
 
     def add(tool: str, **inputs: Any) -> None:
-        params = inspect.signature(tools[tool]).parameters
+        params = inspect.signature(handler(tool)).parameters
         arguments = {k: v for k, v in inputs.items() if v is not None}
         missing = [
             k

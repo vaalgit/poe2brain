@@ -230,6 +230,7 @@ def _run_cli(
     suppress_update_notice: bool = False,
     include_runtime_notices: bool = True,
     full_output: bool = False,
+    prompt_realm: bool = True,
 ) -> None:
     from poe2brain.i18n.resolver import localize_report
     from poe2brain.models.common import Poe2Model
@@ -259,7 +260,7 @@ def _run_cli(
     token = slot_events.set(events)
     try:
         try:
-            if not json_output:
+            if not json_output and prompt_realm:
                 _choose_first_realm()
             result = compute_fn()
             if events:
@@ -277,7 +278,7 @@ def _run_cli(
         except typer.Exit:
             raise
         except Exception as exc:
-            from poe2brain.mcp_server import format_domain_error
+            from poe2brain.mcp.common import format_domain_error
 
             err_payload = format_domain_error(
                 exc, lang=eff_lang, open_browser=True if _CLI_OPEN_BROWSER else None
@@ -365,7 +366,7 @@ def _choose_first_realm() -> None:
     import poe2brain.cli as cli_pkg
 
     if cli_pkg.sys.stdin.isatty() and cli_pkg.sys.stderr.isatty() and get_game_realm() is None:
-        from poe2brain.mcp_server import poe2_init
+        from poe2brain.mcp.knowledge_tools import poe2_init
 
         poe2_init(cli_pkg._prompt_realm())
 

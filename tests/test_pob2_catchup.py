@@ -181,6 +181,15 @@ def test_1_0_wegame_support_gems_and_soul_core() -> None:
 @pytest.mark.parametrize(
     ("zh", "en"),
     [
+        ("每有 2 级玩家等级，+3 闪避值", "Has +3 to Evasion Rating per 2 player levels"),
+        ("每2玩家等級+2閃避值", "Has +2 to Evasion Rating per 2 player levels"),
+        (
+            "每有 2 级玩家等级，+1 能量护盾上限",
+            "Has +1 to maximum Energy Shield per 2 player levels",
+        ),
+        ("每2玩家等級+1最大能量護盾", "Has +1 to maximum Energy Shield per 2 player levels"),
+        ("每有 2 级玩家等级，+1 符文结界上限", "Has +1 to maximum Runic Ward per 2 player levels"),
+        ("每2玩家等級+1最大符文保護", "Has +1 to maximum Runic Ward per 2 player levels"),
         (
             "每个镶嵌的插槽使全局护甲，闪避与能量护盾提高 5%",
             "5% increased Global Armour, Evasion and Energy Shield per Socket filled",
@@ -290,3 +299,40 @@ def test_trade_totals_are_not_item_or_quest_modifiers() -> None:
         "pseudo.pseudo_total_strength"
     ]
     assert canonical_item_modifier("+5 力量") == "+5 to Strength"
+
+
+def test_conditional_passives_use_active_spec_before_evaluation_or_mutation() -> None:
+    from poe2brain.pob.bridge import Pob2BridgeError
+
+    with Pob2Bridge(use_daemon=False) as bridge:
+        svc = BuildService(bridge=bridge)
+        bridge.call("load_build_xml", {"xml": _minimal_pob_xml(tree_version="1_0")})
+        graph, before, _ = _build_passives(svc, "main", None)
+        assert 45422 not in graph.passive_ids
+        assert not bridge.call("search_nodes", {"query": "Anger Management"})["nodes"]
+        with pytest.raises(Pob2BridgeError, match="Oracle"):
+            bridge.call("alloc_nodes", {"nodeIds": [5571, 45422]})
+        for node, reason in [(45422, "Oracle"), (60267, "requires passive"), (15234, "variant")]:
+            with pytest.raises(Pob2BridgeError, match=reason):
+                bridge.call("diff_passive_nodes", {"addNodeIds": [node]})
+            with pytest.raises(Pob2BridgeError, match=reason):
+                bridge.call("simulate_what_if_fast", {"allocNodeIds": [node]})
+        assert _build_passives(svc, "main", None)[1] == before
+
+        xml = _minimal_pob_xml(tree_version="1_0", class_name="Druid", ascendancy_name="Oracle")
+        root = ET.fromstring(xml)
+        root.find("Tree/Spec").attrib.update(
+            classId="11", classInternalId="11", ascendClassId="1", ascendancyInternalId="Druid1"
+        )
+        bridge.call("load_build_xml", {"xml": ET.tostring(root, encoding="unicode")})
+        with pytest.raises(Pob2BridgeError, match="5571"):
+            bridge.call("diff_passive_nodes", {"addNodeIds": [45422]})
+        result = bridge.call("alloc_nodes", {"nodeIds": [45422, 5571]})
+        assert result["allocated"] == [5571, 45422]
+        unlocked, allocated, _ = _build_passives(svc, "main", None)
+        assert {5571, 45422} <= allocated
+        assert 45422 in unlocked.passive_ids and 45422 not in graph.passive_ids
+        assert bridge.call("search_nodes", {"query": "Anger Management"})["nodes"][0]["id"] == 45422
+        with pytest.raises(Pob2BridgeError, match="5571"):
+            bridge.call("mutate_tree", {"removeNodeIds": [5571], "addNodeIds": [45422]})
+        assert _build_passives(svc, "main", None)[1] == allocated

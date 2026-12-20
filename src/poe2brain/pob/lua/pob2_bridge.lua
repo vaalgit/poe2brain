@@ -228,20 +228,14 @@ do
 					end
 					local consumed = false
 					return {
-						read = function(_, fmt)
+						read = function()
 							if consumed then
 								return nil
-							end
-							if fmt == "*a" or fmt == "a" or fmt == nil then
-								consumed = true
-								return cachedTree10Lua
 							end
 							consumed = true
 							return cachedTree10Lua
 						end,
-						close = function()
-							return true
-						end,
+						close = function() return true end,
 					}
 				end
 				return origIoOpen(path, mode)
@@ -252,6 +246,36 @@ do
 	end
 end
 
+-- PoB2 #2619: the cache already combines all affixes per socket. The first-pass
+-- loop must visit each matching socket once instead of breaking after the first.
+-- Only preload the affected CalcSetup version, leaving the checkout untouched.
+do
+	local path = "Modules/CalcSetup.lua"
+	local file = assert(io.open(path, "r"))
+	local source = file:read("*a")
+	file:close()
+	local patched, count = source:gsub(
+		"(%-%- Run first pass radius jewels.-)"
+			.. "(local cache = ([^\r\n]+)%s+if not cache or .-refreshJewelStatCache%(env%))"
+			.. "(%s+end.-modList:CopyList%(cache%.notableModList%)%s+end)%s+break",
+		"local appliedSockets\n%1if not appliedSockets or not appliedSockets[rad.nodeId] then\n"
+			.. "appliedSockets = appliedSockets or {}\n"
+			.. "appliedSockets[rad.nodeId] = true\n%2\ncache = %3%4\nend"
+	)
+	-- PoB2 #2761 now supplies wildcard attacks. When both an equipment
+	-- default and a separate active group have supports, keep both links.
+	local attacks
+	patched, attacks = patched:gsub("if group and legacyGroup then", [[
+		if group and legacyGroup and group.source == "Default Attack" and not legacyGroup.source
+			and #group.gemList > 1 and #legacyGroup.gemList > 1 then
+			legacyGroup = nil
+		end
+		if group and legacyGroup then]])
+	if count == 1 or attacks == 1 then
+		package.preload["Modules.CalcSetup"] = assert(loadstring(patched, "@" .. path))
+	end
+end
+
 -- Boot PathOfBuilding-PoE2 headless environment.
 -- Note: HeadlessWrapper.lua executes _SimpleGraphic.def.lua, which defines no-op Deflate/Inflate,
 -- so we pre-load _SimpleGraphic.def.lua, override Deflate/Inflate BEFORE Launch.lua runs OnInit,
@@ -259,8 +283,11 @@ end
 local bootT0 = os.clock()
 local bootOk, bootErr = pcall(function()
 	dofile("_SimpleGraphic.def.lua")
-	function GetVirtualScreenSize()
-		return 1920, 1080
+	function ConPrintf(fmt, ...)
+		-- #2778 logs once per skill per calculation, displacing real diagnostics.
+		if fmt ~= "minionTypes: %d, undeadMinionTypes %d" then
+			logStderr(string.format(fmt, ...))
+		end
 	end
 	_G.Deflate = function(d, isGzip)
 		local ok, res = pcall(ctx.realDeflate, d, isGzip)
@@ -348,14 +375,8 @@ if mainObj.rareDB then
 	mainObj.rareDB.loading = nil
 end
 if data then
-	-- Keep PoB's raw templates, including generated uniques, without building GUI items.
-	ctx.uniqueText = {}
-	for _, group in pairs(data.uniques) do
-		for _, raw in pairs(group) do
-			local title = raw:match("^%s*([^\r\n]+)")
-			ctx.uniqueText[title] = raw
-		end
-	end
+	-- Keep PoB's raw templates deterministically indexed by (title, baseName) without GUI items.
+	ctx.indexUniqueTemplates(data.uniques)
 	data.uniques = {}
 	data.rares = {}
 end

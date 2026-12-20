@@ -21,7 +21,12 @@ from typing import Any
 
 from poe2brain._subprocess import pid_is_alive, windows_no_window_kwargs
 from poe2brain.config import get_cache_dir
-from poe2brain.pob.arguments import coerce_str_list, normalize_pob_objective, parse_config_kv_pairs
+from poe2brain.pob.arguments import (
+    coerce_str_list,
+    decode_pob2_code_to_xml,
+    normalize_pob_objective,
+    parse_config_kv_pairs,
+)
 from poe2brain.pob.bridge import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     MAX_SUMMARY_CACHE_ENTRIES,
@@ -66,6 +71,7 @@ _READ_ONLY_RPC_METHODS: frozenset[str] = frozenset(
         "snapshot_all_slots",
         "switch_slot",
         "simulate_what_if_fast",
+        "simulate_variants",
         "solve_for",
         "eval_uniques",
         "ablate_slots_batch",
@@ -257,54 +263,47 @@ def _daemon_resolve_equip_items(
     return resolved
 
 
-def _daemon_decode_pob2_xml(code_or_xml: str) -> str:
-    """Zero-dep PoB2 XML / URL-safe base64 zlib share-code decoder (avoids importing `ninja`)."""
-    import base64
-    import zlib
-
-    trimmed = code_or_xml.strip()
-    if not trimmed:
-        raise ValueError("Empty PoB2 build input")
-    if trimmed.startswith("<") or "<PathOfBuilding" in trimmed[:500]:
-        return trimmed
-    compact = "".join(trimmed.split())
-    padded = compact + "=" * ((4 - len(compact) % 4) % 4)
-    try:
-        compressed = base64.urlsafe_b64decode(padded)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(f"Invalid base64 PoB2 share code: {exc}") from exc
-    try:
-        xml_bytes = zlib.decompress(compressed, zlib.MAX_WBITS | 32)
-    except zlib.error:
-        try:
-            xml_bytes = zlib.decompress(compressed, -zlib.MAX_WBITS)
-        except zlib.error as exc:
-            raise ValueError(f"Invalid zlib/gzip stream in PoB2 share code: {exc}") from exc
-    return xml_bytes.decode("utf-8")
-
-
 def _daemon_format_error(exc: Exception) -> dict[str, Any]:
     from poe2brain.output_guard import classify_error_code
 
     err_type = type(exc).__name__
     msg = str(exc)
     if isinstance(exc, Pob2BridgeError):
-        hint = (
-            "Check build share code or item base name (avoid PoE1 or 0.1 'Expert ' bases) "
-            "or run './scripts/bootstrap_pob2.sh' if the PoB2 runtime is missing."
-        )
+        msg_low = msg.lower()
+        if any(
+            tok in msg_low
+            for tok in ("no element found", "invalid pob2 xml", "not well-formed", "syntax error")
+        ):
+            hint = (
+                "Check that the build XML / share code is complete and well-formed "
+                "(<PathOfBuilding2> root), or re-export from Path of Building 2."
+            )
+        else:
+            hint = (
+                "Check build share code or item base name (avoid PoE1 or 0.1 'Expert ' bases) "
+                "or run 'poe2 bootstrap pob2' if the PoB2 runtime is missing."
+            )
+    elif isinstance(exc, FileNotFoundError):
+        hint = "Verify the file path exists and is readable."
     elif isinstance(exc, LookupError) and not isinstance(exc, KeyError):
         msg_low = msg.lower()
-        hint = (
-            "Use 'poe2 ninja search' / poe2_ninja_search() or "
-            "'poe2 ninja snapshots' / poe2_ninja_snapshots() to verify account tag "
-            "(Account-1234), character name, and overview snapshot."
-            if ("poe.ninja" in msg_low or "overview" in msg_low)
-            else (
+        if "poe.ninja" in msg_low or "overview" in msg_low:
+            hint = (
+                "Use 'poe2 ninja search' / poe2_ninja_search() or "
+                "'poe2 ninja snapshots' / poe2_ninja_snapshots() to verify account tag "
+                "(Account-1234), character name, and overview snapshot."
+            )
+        elif "ascendancy" in msg_low or "class" in msg_low:
+            hint = (
                 "Run 'poe2 wiki ascendancy' / poe2_inspect_ascendancy() with no arguments to list "
                 "all playable PoE2 classes and Ascendancies."
             )
-        )
+        else:
+            hint = "Run 'poe2 wiki search <query>' to locate matching PoE2 entities."
+    elif isinstance(exc, KeyError):
+        if len(exc.args) == 1 and isinstance(exc.args[0], str):
+            msg = exc.args[0]
+        hint = "Verify input parameters against 'poe2 wiki' or SKILL.md."
     else:
         hint = "Verify input parameters against 'poe2 wiki' or SKILL.md."
     return {
@@ -1069,11 +1068,11 @@ class Pob2SocketDaemon:
                 add_mod_lines=coerce_str_list(args.get("add_mod")) or None,
                 remove_mod_substrings=coerce_str_list(args.get("remove_mod")) or None,
                 set_quality=args.get("set_quality"),
+                main_skill_group=args.get("main_skill_group"),
+                main_active_skill=args.get("main_active_skill"),
                 gem_edits=[json.loads(edit) for edit in args.get("gem_edit", [])],
                 alloc_node_ids=list(args["alloc_node"]) if args.get("alloc_node") else None,
-                dealloc_node_ids=(
-                    list(args["dealloc_node"]) if args.get("dealloc_node") else None
-                ),
+                dealloc_node_ids=(list(args["dealloc_node"]) if args.get("dealloc_node") else None),
                 set_config=parse_config_kv_pairs(args.get("config_kv")) or None,
                 level=args.get("level"),
                 borrow_from_slot=borrow_from,
@@ -1108,9 +1107,7 @@ class Pob2SocketDaemon:
                 remove_mod_substrings=coerce_str_list(args.get("remove_mod")) or None,
                 set_quality=args.get("set_quality"),
                 alloc_node_ids=list(args["alloc_node"]) if args.get("alloc_node") else None,
-                dealloc_node_ids=(
-                    list(args["dealloc_node"]) if args.get("dealloc_node") else None
-                ),
+                dealloc_node_ids=(list(args["dealloc_node"]) if args.get("dealloc_node") else None),
                 set_config=parse_config_kv_pairs(args.get("config_kv")) or None,
                 level=args.get("level"),
             )
@@ -1234,7 +1231,15 @@ class Pob2SocketDaemon:
         if command == "supports":
             slot = str(args.get("slot") or "main")
             self._ensure_slot_loaded(slot, slots_dir, require_existing=True)
-            return svc.rank_support_gems(slot=slot).model_dump(mode="json")
+            return svc.rank_support_gems(
+                slot=slot,
+                check_support=args.get("check_support"),
+                check_only=bool(args.get("check_only")),
+                replace_gem=args.get("replace_gem"),
+                replace_gem_slot=args.get("replace_gem_slot"),
+                group_index=args.get("group_index"),
+                top_n=int(args.get("top_n", 15)),
+            ).model_dump(mode="json")
 
         if command == "tree":
             from poe2brain.pob.tree_ops import run_tree_tool
@@ -1337,8 +1342,12 @@ class Pob2SocketDaemon:
                 raw_text = cand.read_text(encoding="utf-8").strip()
                 inferred_name = inferred_name or cand.stem
             else:
+                from poe2brain.pob.local_sync import looks_like_build_file_path
+
+                if looks_like_build_file_path(source):
+                    raise FileNotFoundError(f"Build file not found: {source}")
                 raw_text = source
-            xml = normalize_export_item_modifiers(_daemon_decode_pob2_xml(raw_text))
+            xml = normalize_export_item_modifiers(decode_pob2_code_to_xml(raw_text))
             load_params: dict[str, Any] = {
                 "slot": slot,
                 "xml": xml,
@@ -1442,9 +1451,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="poe2brain headless PoB2 warm socket daemon")
     parser.add_argument("--socket", type=Path, default=default_daemon_socket_path())
     parser.add_argument("--pid-file", type=Path, default=None)
-    parser.add_argument(
-        "--idle-timeout", type=float, default=DEFAULT_DAEMON_IDLE_SHUTDOWN_SECONDS
-    )
+    parser.add_argument("--idle-timeout", type=float, default=DEFAULT_DAEMON_IDLE_SHUTDOWN_SECONDS)
     parser.add_argument("--lazy", action="store_true")
     args = parser.parse_args()
 

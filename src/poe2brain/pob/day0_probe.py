@@ -564,9 +564,16 @@ def _auto_select_templates(
         re.search(r"\b(?:block|armour|slam|warcry|totem|heavy stun|mace)\b", all_text)
     )
 
-    # Attribute-driven primary template (version-agnostic: works for any class!)
+    # Attribute-driven template selection (version-agnostic; never hardcodes `has_alt_q` to `Arc`)
     if has_alt_q:
-        return [("caster_es_crit", False, False, "Arc")]
+        primary_use_proj = has_bow_proj or (
+            detail.base_str >= detail.base_int and detail.base_dex >= detail.base_int
+        )
+        return [
+            ("attack_eva_crit", primary_use_proj, has_normal_chest, None),
+            ("caster_es_crit", False, False, None),
+            ("melee_armour_block", False, has_normal_chest, None),
+        ]
     if detail.base_int >= detail.base_str and detail.base_int >= detail.base_dex:
         if detail.base_dex >= detail.base_int:
             return [("attack_eva_crit", False, False, None)]
@@ -575,7 +582,10 @@ def _auto_select_templates(
         return [("melee_armour_block", False, has_normal_chest, None)]
     if has_block_arm and not has_bow_proj and not has_spell:
         return [("melee_armour_block", False, has_normal_chest, None)]
-    return [("attack_eva_crit", has_bow_proj, False, None)]
+    use_proj = has_bow_proj or (
+        detail.base_str == detail.base_dex and detail.base_str > detail.base_int
+    )
+    return [("attack_eva_crit", use_proj, False, None)]
 
 
 def _safe_ratio(num: float, den: float) -> float:
@@ -628,10 +638,13 @@ def probe_ascendancy_day0(
     auto_choices = _auto_select_templates(detail)
     tpl_kind, use_bow, normal_chest, skill_ovr = auto_choices[0]
     if template_override != "auto":
-        tpl_kind = template_override
-        joined_stats = " ".join(s for n in detail.notables for s in n.stats).lower()
-        has_alt = "gem quality grants" in joined_stats or "secondary quality" in joined_stats
-        skill_ovr = "Arc" if (tpl_kind == "caster_es_crit" and has_alt) else None
+        matched_choice = next((c for c in auto_choices if c[0] == template_override), None)
+        if matched_choice is not None:
+            tpl_kind, use_bow, normal_chest, skill_ovr = matched_choice
+        else:
+            tpl_kind = template_override
+            use_bow = False
+            skill_ovr = None
 
     asc_info = active_tree.get_ascendancy(detail.name)
     if asc_info is None:

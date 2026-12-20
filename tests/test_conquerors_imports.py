@@ -185,10 +185,14 @@ Implicits: 0
     stats = build_service.load_build(xml, slot=slot)
     assert stats.main_skill == "Crossbow Shot" and stats.effective_dps > 0
     assert "Sacrifice of Flesh" in stats.keystones
-    summary = build_service.bridge.call("get_build_summary", {"slot": slot})
-    assert [
-        [g["name"] for g in group["gems"]] for group in summary["skills"]["socketGroups"][:2]
-    ] == [["Crossbow Shot", "Deliberation"], ["Crossbow Shot", "Multishot II"]]
+    for reload in (False, True):
+        if reload:
+            saved = build_service.bridge.call("export_build_xml", {"slot": slot})["xml"]
+            build_service.load_build(saved, slot=slot)
+        summary = build_service.bridge.call("get_build_summary", {"slot": slot})
+        assert [
+            [g["name"] for g in group["gems"]] for group in summary["skills"]["socketGroups"][:2]
+        ] == [["Crossbow Shot", "Deliberation"], ["Crossbow Shot", "Multishot II"]]
     assert build_service.audit_build(slot).raw_stats.effective_dps == pytest.approx(
         stats.effective_dps
     )

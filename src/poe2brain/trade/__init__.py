@@ -69,6 +69,7 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "build_prefilled_trade_url",
         "build_trade_link",
         "list_trade_presets",
+        "open_trade_links",
         "search_trade_stats",
     ),
     "poe2brain.trade.stat_matcher": (
@@ -88,6 +89,18 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "build_trade_url",
         "deduplicate_listings_by_account",
         "summarize_price_check",
+    ),
+    "poe2brain.trade.value_picks": (
+        "CuratedMarketSummary",
+        "CuratedPickRole",
+        "CuratedShoppingListReport",
+        "CuratedValuePick",
+        "CuratedValuePicksReport",
+        "ShoppingListSlotResult",
+        "curate_from_live_upgrade_report",
+        "curate_shopping_list",
+        "curate_value_picks",
+        "search_and_curate_picks",
     ),
 }
 

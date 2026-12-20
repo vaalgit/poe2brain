@@ -18,6 +18,7 @@ from poe2brain.cli import app
 from poe2brain.config import (
     BUNDLED_DATA_DIR,
     DEFAULT_LEAGUE,
+    POB2_PINNED_COMMIT,
     POE2_PATCH,
     REPO_ROOT,
     USER_AGENT,
@@ -34,7 +35,8 @@ from poe2brain.http import (
     get_cached_json,
     parse_rate_limit_headers,
 )
-from poe2brain.mcp_server import mcp, poe2_status
+from poe2brain.mcp import mcp
+from poe2brain.mcp.core_tools import poe2_status
 from poe2brain.models import (
     AffixSide,
     BaseItemSummary,
@@ -1062,3 +1064,24 @@ def test_sync_gamedata_build_database_synthetic_roundtrip(tmp_path: Path) -> Non
         assert any(row[0] == "Lightning Arrow" for row in cjk_hits)
     finally:
         conn.close()
+
+
+def test_pob2_additional_attack_time_pin() -> None:
+    from poe2brain.pob.bootstrap import read_pob2_manifest_commit
+
+    paths = get_pob2_paths()
+    if not paths.src_dir.is_dir():
+        pytest.skip("Native PoB2 runtime unavailable")
+    assert read_pob2_manifest_commit(paths) == POB2_PINNED_COMMIT
+    skills = (paths.src_dir / "Data/Skills/act_str.lua").read_text()
+    for name, seconds in (("Bloodied Blade", 0.5), ("Sand Scour", 0.25)):
+        skill = skills.split(f'name = "{name}"', 1)[1].split("\n}", 1)[0]
+        assert f"additionalAttackTime = {seconds}," in skill
+    assert "additionalAttackTime" in (paths.src_dir / "Modules/CalcOffence.lua").read_text()
+
+
+def test_rate_limit_account_without_rules() -> None:
+    headers = {"X-Rate-Limit-Account": "2:10:60", "X-Rate-Limit-Account-State": "2:10:0"}
+    assert parse_rate_limit_headers(headers)[0].is_exhausted
+    headers["X-Rate-Limit-Ip"] = "4:10:60"
+    assert [w.rule for w in parse_rate_limit_headers(headers)] == ["Ip", "Account"]

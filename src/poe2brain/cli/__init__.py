@@ -129,7 +129,11 @@ def _try_stdlib_fast_path(argv: list[str]) -> int | None:
 def collect_engine_status() -> Any:
     """Collect runtime readiness status without importing heavy PoB/filter/ninja modules."""
     from poe2brain import ATTRIBUTION, LICENSE_SPDX, __version__
-    from poe2brain.cli._fast_common import _read_pob2_manifest_commit_fast
+    from poe2brain.cli._fast_common import (
+        _fast_local_pob2_tree_version,
+        _parse_version_tuple_fast,
+        _read_pob2_manifest_commit_fast,
+    )
     from poe2brain.config import (
         BUNDLED_DATA_DIR,
         DEFAULT_LEAGUE,
@@ -158,6 +162,7 @@ def collect_engine_status() -> Any:
         exp_low = expected_ref.lower()
         matches_pinned = act_low.startswith(exp_low) or exp_low.startswith(act_low)
 
+    tree_ver = _fast_local_pob2_tree_version()
     return EngineStatus(
         game_realm=realm,
         version=__version__,
@@ -177,6 +182,10 @@ def collect_engine_status() -> Any:
         pob2_src_dir=str(pob2.src_dir) if pob2.src_dir.is_dir() else None,
         pob2_commit=actual_commit,
         pob2_commit_matches_pinned=matches_pinned,
+        pob2_tree_version=tree_ver,
+        pob2_tree_native_1_0=bool(
+            tree_ver and _parse_version_tuple_fast(tree_ver.replace("_", "."))[:2] >= (1, 0)
+        ),
         browser_impersonation=impersonation_enabled(),
         update=get_update_status(),
     )
@@ -215,6 +224,7 @@ def _build_typer_app() -> Any:
         _run_cli,
         set_open_browser,
     )
+    from poe2brain.config import GameRealm, realm_override
     from poe2brain.output_guard import (
         OutputControls,
         parse_fields_spec,
@@ -227,6 +237,7 @@ def _build_typer_app() -> Any:
     globals().update(
         {
             "Annotated": Annotated,
+            "GameRealm": GameRealm,
             "JsonOpt": JsonOpt,
             "typer": typer,
         }
@@ -385,11 +396,15 @@ def _build_typer_app() -> Any:
 
         def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
             controls, cleaned = _extract_output_controls(list(args), ctx=ctx)
-            # Preserve the original bare switch alongside --corrupted yes/no/any.
-            if cleaned[:2] in (["trade", "link"], ["trade", "search"]) and "--corrupted" in cleaned:
-                pos = cleaned.index("--corrupted") + 1
-                if pos == len(cleaned) or cleaned[pos].startswith("-"):
-                    cleaned.insert(pos, "yes")
+            # Trade and economy accept the one-shot realm after the command too.
+            if cleaned[:1] in (["trade"], ["econ"]):
+                for pos, arg in enumerate(cleaned):
+                    if arg == "--":
+                        break
+                    if arg == "--realm" or arg.startswith("--realm="):
+                        end = pos + (2 if arg == "--realm" else 1)
+                        cleaned = cleaned[pos:end] + cleaned[:pos] + cleaned[end:]
+                        break
             ctx.meta["poe2_output_controls"] = controls
             if controls.full or controls.compact:
                 leaf = self._resolve_target_command(ctx, cleaned)
@@ -449,6 +464,11 @@ def _build_typer_app() -> Any:
                 parent: Any = None,
                 **extra: Any,
             ) -> Any:
+                # Handle the bare switch after root options such as --realm have been parsed.
+                if name == "trade" and args[:1] in (["link"], ["search"]) and "--corrupted" in args:
+                    pos = args.index("--corrupted") + 1
+                    if pos == len(args) or args[pos].startswith("-"):
+                        args.insert(pos, "yes")
                 return self._load().make_context(info_name, args, parent=parent, **extra)
 
             def invoke(self, ctx: Any) -> Any:
@@ -513,6 +533,9 @@ def _build_typer_app() -> Any:
 
     def _root_callback(
         ctx: typer.Context,
+        realm: Annotated[
+            GameRealm | None, typer.Option("--realm", help="Override the realm for this command.")
+        ] = None,
         version: Annotated[
             bool,
             typer.Option(
@@ -535,6 +558,9 @@ def _build_typer_app() -> Any:
         ] = False,
     ) -> None:
         """Path of Exile 2 intelligence engine for AI agents and power users."""
+        if realm is not None:
+            token = realm_override.set(realm)
+            ctx.call_on_close(lambda: realm_override.reset(token))
         set_open_browser(open_browser)
         if ctx.invoked_subcommand is None:
             _choose_first_realm()
@@ -632,6 +658,12 @@ def _build_typer_app() -> Any:
             "poe2brain.cli.filter_cmds",
             "filter_app",
             "Start with 'restyle semi_strict' for a NeverSink-based filter (base-only by default).",
+        ),
+        (
+            "discover",
+            "poe2brain.cli.discover_cmds",
+            "discover_app",
+            "Phase 2 mechanic discovery: MIG, M1-M5 generators, structural detectors.",
         ),
         (
             "auth",

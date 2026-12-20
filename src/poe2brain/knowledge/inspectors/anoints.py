@@ -295,7 +295,11 @@ def inspect_anoint(
         display_q = ", ".join(triplet)
     else:
         assert clean_q is not None
-        q_translated = translate_zh_query(clean_q)
+        from poe2brain.i18n.resolver import translate_query
+
+        q_translated = translate_query(db, clean_q, "passive")
+        if q_translated == clean_q:
+            q_translated = translate_zh_query(clean_q)
         q_low = q_translated.lower()
         exact = [r for r in all_rows if r["name"].lower() == q_low]
         if exact:
@@ -316,8 +320,14 @@ def inspect_anoint(
             ]
             matched_recs = (prefix + sub + stat_hits)[:10]
         if not matched_recs:
+            import difflib
+
+            low_to_name = {r["name"].lower(): str(r["name"]) for r in all_rows}
+            close_keys = difflib.get_close_matches(q_low, list(low_to_name.keys()), n=3, cutoff=0.6)
+            suggestions = [low_to_name[k] for k in close_keys]
+            did_you_mean = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
             raise LookupError(
-                f"No PoE2 {POE2_PATCH} anointable Notable found matching '{clean_q}'."
+                f"No PoE2 {POE2_PATCH} anointable Notable found matching '{clean_q}'.{did_you_mean}"
             )
         display_q = clean_q
 

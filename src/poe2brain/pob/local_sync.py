@@ -26,6 +26,24 @@ from poe2brain.pob.bootstrap import windows_registry_pob2_dirs
 POB2_BUILDS_DIR_ENV = "POE2BRAIN_POB2_BUILDS_DIR"
 
 
+_BUILD_FILE_SUFFIXES = (".xml", ".build", ".json", ".txt", ".pob")
+
+
+def looks_like_build_file_path(source: str) -> bool:
+    """Return True when `source` looks like a local build file path rather than a share code."""
+    s = source.strip()
+    if not s or "\n" in s or len(s) >= 512:
+        return False
+    low = s.lower()
+    if low.startswith(("<", "{", "http://", "https://")) or s == "-":
+        return False
+    if low.endswith(_BUILD_FILE_SUFFIXES):
+        return True
+    if s.startswith(("/", "./", "../", "~/")) or "\\" in s:
+        return True
+    return len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\")
+
+
 def build_input_file(source: str) -> Path | None:
     if "\n" in source or source.startswith(("<", "{", "http://", "https://")):
         return None
@@ -235,3 +253,67 @@ def resolve_local_pob2_build(
     raise LookupError(
         f"No local PoB2 build matching '{name_or_path}'. Available recent builds: {available}"
     )
+
+
+def exact_desktop_build(target: str, builds_dir: Path | None = None) -> Path:
+    """Find one exact XML under Builds, including a named subfolder."""
+    path = Path(target).expanduser()
+    if path.suffix.lower() != ".xml":
+        path = path.with_name(path.name + ".xml")
+    roots = [builds_dir.expanduser()] if builds_dir else candidate_local_pob2_build_dirs()
+    matches = set()
+    for root in roots:
+        root = root.resolve()
+        if not root.is_dir():
+            continue
+        candidates = (
+            (root / path,)
+            if path.parent != Path(".")
+            else (p for p in root.rglob("*.xml") if p.name == path.name)
+        )
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(root) and resolved.is_file():
+                matches.add(resolved)
+    if not matches:
+        raise FileNotFoundError(f"No exact XML file for {target!r} in the PoB2 Builds folder")
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous build {target!r}. Specify its subfolder or --dir.")
+    return matches.pop()
+
+
+def verify_desktop_build(
+    target: str, *, builds_dir: Path | None = None, sha256: str | None = None
+) -> dict:
+    """Read the destination once so the digest and metadata describe the same bytes."""
+    import hashlib
+
+    path = exact_desktop_build(target, builds_dir)
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if sha256 is not None and digest != sha256.lower():
+        raise ValueError(f"SHA-256 mismatch for {path.name}. Found {digest}")
+    try:
+        root = ElementTree.fromstring(data)
+    except ElementTree.ParseError as exc:
+        raise ValueError(f"Malformed XML in {path.name}: {exc}") from exc
+    build = root.find("Build")
+    if root.tag != "PathOfBuilding2" or build is None:
+        raise ValueError("Expected a PathOfBuilding2 document with a Build element")
+    cls = build.get("className", "").strip()
+    level = int(build.get("level") or 0)
+    if not cls or not 1 <= level <= 100:
+        raise ValueError("Missing or invalid PoB2 character class or level")
+    imported = root.find("Import")
+    return {
+        "path": str(path),
+        "size_bytes": len(data),
+        "sha256": digest,
+        "xml_valid": True,
+        "name": path.stem,
+        "character_name": build.get("characterName")
+        or (imported.get("lastCharacter") if imported is not None else None),
+        "class_name": cls,
+        "ascendancy_name": build.get("ascendClassName"),
+        "level": level,
+    }

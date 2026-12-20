@@ -13,8 +13,8 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from poe2brain import mcp_server
 from poe2brain.config import get_pob2_dir
+from poe2brain.mcp import common
 from poe2brain.mcp.common import get_mcp_server
 from poe2brain.models.builds import BuildStats, UnparsedModifier, WeaponSwapAudit
 from poe2brain.pob import BuildService
@@ -43,6 +43,12 @@ LOG = """2026/12/10 23:59:51 123 1a [INFO Client 1] Connecting to instance
 2026/12/11 00:00:04 [INFO Client 1] Disconnecting
 """
 RECAP = "Damage source: Vaal Brute\nPrevious hit: 90 Fire\nLethal hit: 4,320 Physical"
+# PoE2 1.0 names the player in its own death line, exactly like a party member's death.
+POE2_LOG = """\
+2026/12/11 19:10:03 95240200 775ae813 [INFO Client 28680] [SCENE] Set Source [The Grelwood]
+2026/12/11 19:14:31 95240953 3ef23181 [INFO Client 28680] : ExampleWitch has been slain.
+2026/12/11 19:14:35 95240960 3ef23181 [INFO Client 28680] : PartyFriend has been slain.
+"""
 
 
 def _build(support: str = "Rapid Casting I", level: int = 90) -> str:
@@ -96,10 +102,10 @@ def pob(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pob_daemon_socket: Path
     monkeypatch.setenv("POE2BRAIN_NO_UPDATE_CHECK", "1")
     monkeypatch.setenv("POE2BRAIN_NO_AUTO_UPDATE", "1")
     monkeypatch.setenv(POB_SOCKET_ENV_VAR, str(pob_daemon_socket))
-    service = mcp_server.get_build_service()
+    service = common.get_build_service()
     assert service.bridge.ping()["hasNative10Data"]
     service.load_build(_build(), slot=SLOT)
-    mcp_server.save_pob_slot_snapshot(service, SLOT)
+    common.save_pob_slot_snapshot(service, SLOT)
     return service
 
 
@@ -294,6 +300,37 @@ def test_log_cli_mcp_and_recap(pob: BuildService, tmp_path: Path) -> None:
     assert _mcp("hc_audit", top_nodes=0)["session_summary"] is None
 
 
+def test_character_name_attributes_named_deaths(pob: BuildService, tmp_path: Path) -> None:
+    named = parse_client_log(LOG, character_name="OtherPlayer")
+    assert [death["timestamp"] for death in named["deaths"]] == [
+        "2026-12-10T23:59:55",
+        "2026-12-10T23:59:56",
+        "2026-12-11T00:00:03",
+    ]
+    path = tmp_path / "Client.txt"
+    path.write_text(POE2_LOG, encoding="utf-8")
+    anonymous = _cli(
+        "hc-audit", "--client-log", str(path), "--death-recap", RECAP, "--top-nodes", "0"
+    )
+    assert anonymous["session_summary"]["deaths"] == []
+    report = _mcp("hc_audit", client_log=POE2_LOG, character_name="ExampleWitch", top_nodes=0)
+    assert report["session_summary"] == parse_client_log(POE2_LOG, character_name="ExampleWitch")
+    cli = _cli(
+        "hc-audit",
+        "--client-log",
+        str(path),
+        "--character",
+        "ExampleWitch",
+        "--death-recap",
+        RECAP,
+        "--top-nodes",
+        "0",
+    )
+    (death,) = cli["session_summary"]["deaths"]
+    assert death["zone"] == "The Grelwood" and death["killer"] == "Vaal Brute"
+    assert death["amount"] == 4320 and death["damage_type"] == "physical"
+
+
 def test_native_support_rejections_and_swaps(pob: BuildService) -> None:
     def check(name: str, **options: Any) -> dict[str, Any]:
         return pob.bridge.call(
@@ -339,3 +376,33 @@ def test_ranked_support_cli_and_mcp(pob: BuildService) -> None:
     )
     assert cli["support_check"]["status"] == "compatible"
     assert cli["support_check"]["failed_requirement"] is None
+
+
+def test_check_only_support_latency_and_parity(pob: BuildService) -> None:
+    from time import perf_counter
+
+    with pytest.raises(ValueError, match="check_support"):
+        pob.rank_support_gems(slot=SLOT, check_only=True)
+    for name, expected in (
+        ("Rapid Attacks I", "unsupported_skill_type"),
+        ("Rapid Casting II", "duplicate_family"),
+        ("Invalid", "not_found"),
+    ):
+        start = perf_counter()
+        report = pob.rank_support_gems(slot=SLOT, check_support=name, check_only=True)
+        elapsed = perf_counter() - start
+        print(f"{name} check-only {elapsed * 1000:.2f} ms")
+        assert elapsed < 0.2
+        assert report.support_check["status"] == expected
+        assert (
+            report.total_valid == 0 and not report.candidates and not report.current_support_impacts
+        )
+    start = perf_counter()
+    cli = _cli(
+        "supports", "--check-support", "Rapid Casting II", "--replace-slot", "1", "--check-only"
+    )
+    print(f"CLI check-only {(perf_counter() - start) * 1000:.2f} ms")
+    mcp = _mcp("supports", check_support="Rapid Casting II", replace_gem_slot=1, check_only=True)
+    assert cli["support_check"] == mcp["support_check"]
+    assert cli["support_check"]["compatible"]
+    assert cli["candidates"] == mcp["candidates"] == []

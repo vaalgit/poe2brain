@@ -7,6 +7,7 @@ from functools import lru_cache as lru_cache
 from typing import TYPE_CHECKING, Any
 
 from poe2brain.i18n.resolver import is_zh_language
+from poe2brain.knowledge.affinities import SOVEREIGN
 from poe2brain.knowledge.db import GamedataDB as GamedataDB
 from poe2brain.models.builds import (  # noqa: F401
     ActiveSkillTelemetry,
@@ -64,10 +65,12 @@ from poe2brain.pob.audit_items import (  # noqa: F401
     _strip_vaal_limbs_from_xml,
 )
 from poe2brain.pob.audit_patch_rules import (
+    _MELTING_MAELSTROM_RULE,
     _OFFICIAL_1_0_SOURCE_NOTE_EN,
     _OFFICIAL_1_0_SOURCE_NOTE_ZH,
 )
 from poe2brain.pob.audit_patch_rules import _POB2_1_0_REMOVED_SUPPORTS as _POB2_1_0_REMOVED_SUPPORTS
+from poe2brain.pob.audit_session import session_findings
 from poe2brain.pob.audit_spirit import (  # noqa: F401
     _alternate_build_stats,
     _audit_spirit_reservations,
@@ -84,10 +87,15 @@ from poe2brain.pob.audit_synergies import (  # noqa: F401
     _ELE_PEN_TEXT_RE,
     _ELE_RES_CURSE_NEEDLES,
     _UNMODELED_SKILL_RULES,
+    _collect_enabled_active_skill_names,
     _detect_conditional_support_padding,
     _detect_resist_inversion_and_ignore_anti_synergies,
     _detect_resource_and_stealth_conflicts,
     _detect_unmodeled_poe2_mechanics,
+    audit_affinities,
+    detect_1_0_blindspots,
+    detect_unmodeled_combo_factors,
+    has_alt_quality_ascendancy_scaling,
 )
 from poe2brain.pob.bridge import Pob2BridgeError
 from poe2brain.pob.hc_audit import _evaluate_hc_rip_risks, _find_pragmatism, _to_zh_locale
@@ -192,15 +200,8 @@ def audit_build(
             )
             res = service.bridge.call("audit_build", params, timeout=timeout_s)
         else:
-            active_slot = slot
-            try:
-                active_slot = str(service.list_slots().get("activeSlot") or slot)
-            except Exception:
-                active_slot = slot
-            with service._scratch_slot(
-                slot, prefix="audit_sg", restore_slot=active_slot
-            ) as work_slot:
-                exported = service.bridge.call("export_build_xml", {"slot": work_slot})
+            with service.ephemeral_slot("audit_sg") as work_slot:
+                exported = service.bridge.call("export_build_xml", {"slot": slot})
                 service.bridge.call(
                     "load_build_xml",
                     {"slot": work_slot, "xml": exported["xml"], "skillGroup": sg_int},
@@ -270,14 +271,21 @@ def audit_build(
     )
     herbalism_gem = _find_equipped_herbalism(skills_info)
 
+    sovereign = None
+    maelstrom = None
     non_unique_life_flask_slots: set[str] = set()
     any_life_flask_slots: set[str] = set()
     for it in summary_items:
         if not isinstance(it, Mapping):
             continue
         slot_nm = str(it.get("slot") or "")
+        if slot_nm.startswith("Jewel ") and it.get("title") == SOVEREIGN:
+            sovereign = it
         if not slot_nm.startswith("Flask"):
             continue
+        title = str(it.get("title") or it.get("name") or "").split(",", 1)[0].strip()
+        if title.lower() == _MELTING_MAELSTROM_RULE[0]:
+            maelstrom = title
         comb = f"{it.get('name') or ''} {it.get('baseName') or ''}".lower()
         if "life flask" in comb or "生命药剂" in comb:
             any_life_flask_slots.add(slot_nm)
@@ -318,9 +326,7 @@ def audit_build(
                 )
             )
         elif (
-            zh
-            and unresolved_eq
-            and raw_warn.startswith("Planner slots without full PoB item text")
+            zh and unresolved_eq and raw_warn.startswith("Planner slots without full PoB item text")
         ):
             warnings.append(
                 _to_zh_locale(
@@ -330,9 +336,7 @@ def audit_build(
                 )
             )
         elif (
-            zh
-            and unplaced_chakra
-            and raw_warn.startswith("Chakra runes without slot coordinates")
+            zh and unplaced_chakra and raw_warn.startswith("Chakra runes without slot coordinates")
         ):
             warnings.append(
                 _to_zh_locale(
@@ -393,7 +397,10 @@ def audit_build(
     )
     if drift_1_0_active and (
         not drift_config
-        or not any(isinstance(it, Mapping) and it.get("raw") for it in summary_items)
+        or (
+            bool(summary_items)
+            and not any(isinstance(it, Mapping) and it.get("raw") for it in summary_items)
+        )
     ):
         try:
             full_summary = service.bridge.call(
@@ -511,8 +518,16 @@ def audit_build(
         sust_stats_raw, ws_raw, summary_items, skills_info
     )
     is_dual_ws_spirit_overlap, shared_sets = _audit_spirit_reservations(
-        sust_stats, alternates, ws_raw, spirit_reservations, spirit_breakdown_raw,
-        ws2_populated, ws2_tree_configured, warning_codes, warnings, _loc,
+        sust_stats,
+        alternates,
+        ws_raw,
+        spirit_reservations,
+        spirit_breakdown_raw,
+        ws2_populated,
+        ws2_tree_configured,
+        warning_codes,
+        warnings,
+        _loc,
     )
     if not apply_dewater and not res.get("restoredVerified", True):
         warning_codes.append("snapshot_drift")
@@ -552,7 +567,9 @@ def audit_build(
             f"if {top_alt['skillName']} is your primary damage skill."
         )
 
-    support_padding_flags = _detect_conditional_support_padding(skills_info, sust_stats)
+    support_padding_flags = _detect_conditional_support_padding(
+        skills_info, sust_stats, items=drift_items, tree_info=tree_info
+    )
     for sp_warn in support_padding_flags:
         if sp_warn.startswith("Conditional support"):
             warning_codes.append("conditional_support_padding")
@@ -608,9 +625,7 @@ def audit_build(
     )
     equipped_vaal_limbs = _detect_vaal_limbs(summary_items)
     vaal_limb_audit: VaalLimbAudit | None = (
-        _simulate_vaal_limb_death_loss(
-            service, slot, raw_stats, equipped_vaal_limbs, lang=lang
-        )
+        _simulate_vaal_limb_death_loss(service, slot, raw_stats, equipped_vaal_limbs, lang=lang)
         if equipped_vaal_limbs
         else None
     )
@@ -662,6 +677,7 @@ def audit_build(
         elif risk.severity in ("critical", "high") and risk.risk_id in (
             "bleed_poison_es_bypass",
             "chaos_2x_es_vulnerability",
+            "low_chaos_mitigation",
             "low_pinnacle_phys_max_hit",
             "unmet_attribute_requirements",
             "unpayable_mana_cost",
@@ -684,8 +700,14 @@ def audit_build(
             attr_margins[attr_label] = int(have_v - req_v)
 
     weapon_swap_audit = _audit_weapon_swaps(
-        sust_stats, alternates, ws_raw, ws2_populated, shared_sets,
-        unknown_resists, warning_codes, warnings,
+        sust_stats,
+        alternates,
+        ws_raw,
+        ws2_populated,
+        shared_sets,
+        unknown_resists,
+        warning_codes,
+        warnings,
     )
 
     bottlenecks: list[str] = []
@@ -862,9 +884,7 @@ def audit_build(
         active_skill_telemetry = ActiveSkillTelemetry(
             skill_name=str(telem_raw.get("skillName") or ""),
             totem_limit=int(telem_raw.get("totemLimit") or 0),
-            triggered_by=(
-                str(telem_raw["triggeredBy"]) if telem_raw.get("triggeredBy") else None
-            ),
+            triggered_by=(str(telem_raw["triggeredBy"]) if telem_raw.get("triggeredBy") else None),
             trigger_rate_cap=round(float(telem_raw.get("triggerRateCap") or 0.0), 3),
             skill_trigger_rate=round(float(telem_raw.get("skillTriggerRate") or 0.0), 3),
             parts=[
@@ -895,9 +915,7 @@ def audit_build(
             )
         active_parts = [p for p in active_skill_telemetry.parts if p.combined_dps > 0]
         if len(active_parts) >= 2:
-            part_summary = ", ".join(
-                f"{p.label}: {p.combined_dps:,.0f}" for p in active_parts[:4]
-            )
+            part_summary = ", ".join(f"{p.label}: {p.combined_dps:,.0f}" for p in active_parts[:4])
             warning_codes.append("multi_part_skill_dps")
             warnings.append(
                 _loc(
@@ -920,11 +938,48 @@ def audit_build(
             )
         )
 
+    active_combo_skills = _collect_enabled_active_skill_names(sust_stats, skills_info)
+    sheet_dps_unreliable, unmodeled_combo_factors, combo_warnings = detect_unmodeled_combo_factors(
+        active_combo_skills,
+        has_alt_quality_ascendancy=has_alt_quality_ascendancy_scaling(sust_stats, tree_info),
+    )
+
     unmodeled_mechanics = _detect_unmodeled_poe2_mechanics(
         sust_stats,
         skills_info,
         has_headhunter=bool(res.get("hasHeadhunter")),
+        tree_info=tree_info,
+        precomputed_combo_warnings=combo_warnings,
     )
+    if sheet_dps_unreliable and "sheet_dps_unreliable" not in warning_codes:
+        warning_codes.append("sheet_dps_unreliable")
+        factor_skills = list(
+            dict.fromkeys(cw.skill_or_item for cw in combo_warnings if cw.skill_or_item)
+        )
+        sk_summary = ", ".join(factor_skills)
+        sk_summary_zh = "、".join(factor_skills)
+        warnings.append(
+            _loc(
+                f"Sheet DPS unreliable ({sk_summary}): PoB2 omits {len(unmodeled_combo_factors)} "
+                "unmodeled multi-fragment, DoT-acceleration, resource/heat, or ground-inheritance "
+                "multiplier(s), so reported sheet DPS does not reflect full combo output — never "
+                "discard or rank this build by raw EffectiveDPS/FullDPS alone.",
+                f"面板秒伤不可靠（{sk_summary_zh}）：PoB2 未建模 {len(unmodeled_combo_factors)} "
+                "项碎片合并、加速持续伤、资源/热量翻倍或地面伤害继承乘区，"
+                "报告面板无法反映完整联动输出，切勿仅凭裸 EffectiveDPS/FullDPS 淘汰或排序该构筑。",
+            )
+        )
+    blindspots, blindspot_unreliable = detect_1_0_blindspots(
+        sust_stats,
+        skills_info,
+        drift_items,
+        tree_info,
+        weapon_set_count=ws_raw.get("weaponSetCount"),
+    )
+    unmodeled_mechanics.extend(blindspots)
+    if blindspot_unreliable:
+        sheet_dps_unreliable = True
+        warning_codes.append("sheet_dps_unreliable")
     if drift_1_0_active:
         unmodeled_mechanics.extend(
             _detect_pob2_1_0_calc_drift(
@@ -941,6 +996,14 @@ def audit_build(
                 loaded_tree_version=loaded_tree_version,
                 patch_overlay=str(res.get("patchOverlay") or "1.0"),
                 lang=lang,
+            )
+        )
+    elif maelstrom:
+        # Native 1.0 data still leaves the flask's end-of-effect self-hit unmodeled.
+        _, code, severity, en, zh_msg = _MELTING_MAELSTROM_RULE
+        unmodeled_mechanics.append(
+            UnmodeledMechanicWarning(
+                code=code, skill_or_item=maelstrom, severity=severity, reason=_loc(en, zh_msg)
             )
         )
     unmodeled_1_0_elements = list(
@@ -1006,17 +1069,13 @@ def audit_build(
             else ""
         )
         herb_note_zh = (
-            f" {herbalism_gem} 已豁免虚假药剂覆盖/虚高有效生命告警。"
-            if herbalism_gem
-            else ""
+            f" {herbalism_gem} 已豁免虚假药剂覆盖/虚高有效生命告警。" if herbalism_gem else ""
         )
         reverie_1_0_en = (
             " 1.0 nerf: Reverie now has 60–70% less Life Flask Recovery (was 40–60%, divinable; "
             "https://pathofexile2.com/community/post/683)."
         )
-        reverie_1_0_zh = (
-            " 1.0 削弱：Reverie 生命药剂回复总降由 40–60% 恶化至 60–70%（可神圣洗）。"
-        )
+        reverie_1_0_zh = " 1.0 削弱：Reverie 生命药剂回复总降由 40–60% 恶化至 60–70%（可神圣洗）。"
         unmodeled_mechanics.append(
             UnmodeledMechanicWarning(
                 code="reverie_constant_life_flask_synergy",
@@ -1036,14 +1095,36 @@ def audit_build(
     for um in unmodeled_mechanics:
         if um.code not in warning_codes:
             warning_codes.append(um.code)
+            tag = "[CRITICAL] " if um.severity == "critical" else ""
             warnings.append(
                 _loc(
-                    f"Unmodeled PoB2 mechanic ({um.skill_or_item}): {um.reason}",
-                    f"PoB2 未建模机制（{um.skill_or_item}）：{um.reason}",
+                    f"{tag}Unmodeled PoB2 mechanic ({um.skill_or_item}): {um.reason}",
+                    f"{tag}PoB2 未建模机制（{um.skill_or_item}）：{um.reason}",
                 )
             )
 
+    session = session_findings(
+        {**res, "items": drift_items, "config": drift_config}, level=raw_stats.level
+    )
+    unmodeled_mechanics.extend(session.warnings)
+    for finding in session.warnings:
+        warning_codes.append(finding.code)
+        warnings.append(f"[{finding.severity.upper()}] {finding.skill_or_item}: {finding.reason}")
+        if finding.code == "unparsed_heat_passive":
+            sheet_dps_unreliable = True
+            warning_codes.append("sheet_dps_unreliable")
+
+    affinities = audit_affinities(sovereign, summary_items, sust_stats, skills_info, tree_info)
+    for progress in affinities:
+        if progress.conflicts:
+            warning_codes.append("affinity_conflict")
+            warnings.extend(
+                f"{progress.name} / {source} — {reason}"
+                for source, reason in progress.conflicts.items()
+            )
+
     return DewateredAudit(
+        affinities=affinities,
         slot_name=slot,
         patch_overlay=str(res.get("patchOverlay") or ("1.0" if drift_1_0_active else "off")),
         configured_boss=res.get("configuredBoss"),
@@ -1067,6 +1148,8 @@ def audit_build(
         active_skill_telemetry=active_skill_telemetry,
         buff_provenance=buff_provenance,
         unmodeled_mechanics=unmodeled_mechanics,
+        sheet_dps_unreliable=sheet_dps_unreliable,
+        unmodeled_combo_factors=unmodeled_combo_factors,
         unmodeled_1_0_elements=unmodeled_1_0_elements,
         patch_1_0_entity_deltas=patch_1_0_entity_deltas,
         warnings=warnings,
