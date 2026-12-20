@@ -455,6 +455,70 @@ def _zh_requirements(text: str) -> str:
     return "Requires: " + ", ".join(parts)
 
 
+_ZH_HEADER_DOMAINS = (
+    (("已破裂", "破裂", "已破溃", "破溃"), "Fractured"),
+    (("已褻瀆", "褻瀆", "已亵渎", "亵渎"), "Desecrated"),
+    (("已工藝", "工藝", "已工艺", "工艺"), "Crafted"),
+)
+_ZH_HEADER_KINDS = (
+    (("前綴", "前缀"), "Prefix Modifier"),
+    (("後綴", "后缀"), "Suffix Modifier"),
+    (("固定詞綴", "固定词缀", "隱性詞綴", "隐性词缀", "基底"), "Implicit Modifier"),
+    (("傳奇詞綴", "传奇词缀"), "Unique Modifier"),
+)
+_ZH_HEADER_TIER_RE = re.compile(
+    r"[（(]\s*(?:階層|阶层|階級|阶级|等階|等阶)\s*[:：]\s*(\d+)\s*[）)]"
+)
+_ZH_HEADER_NAME_RE = re.compile(r"[\"“”「]([^\"“”「」]*)[\"“”」]")
+_ZH_INLINE_ROLL_RE = re.compile(
+    r"(?P<val>(?<![\d.])[+-]?\d+(?:\.\d+)?)"
+    r"\((?P<range>[+-]?\d+(?:\.\d+)?(?:-[+-]?\d+(?:\.\d+)?)?)\)"
+)
+_EN_NUMBER_RE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])")
+
+
+def _zh_mod_header(line: str) -> str | None:
+    """Turn an advanced-mode `{ 已褻瀆 後綴 "名"(階層：1) — 標籤 }` header into the English form."""
+    parts = re.split(r"\s*[\u2014\u2013]\s*", line.strip()[1:-1].strip())
+    head = parts[0]
+    kind = next((en for keys, en in _ZH_HEADER_KINDS if any(k in head for k in keys)), None)
+    if kind is None:
+        return None
+    words = [
+        en
+        for keys, en in _ZH_HEADER_DOMAINS
+        if any(head.startswith(k) or f" {k}" in head for k in keys)
+    ]
+    out = " ".join([*words, kind])
+    if name := _ZH_HEADER_NAME_RE.search(head):
+        out += f' "{name[1]}"'
+    if tier := _ZH_HEADER_TIER_RE.search(head):
+        out += f" (Tier: {tier[1]})"
+    tags = [t for t in parts[1:] if t and not contains_cjk(t)]
+    return "{ " + " \u2014 ".join([out, *tags]) + " }"
+
+
+def _translate_rolled_modifier(text: str) -> str:
+    """Translate a line with inline rolls like `+146(140-159)最大生命`, keeping the rolls."""
+    rolls = list(_ZH_INLINE_ROLL_RE.finditer(text))
+    if not rolls:
+        return canonical_item_modifier(text)
+    english = canonical_item_modifier(_ZH_INLINE_ROLL_RE.sub(lambda m: m["val"], text))
+    if contains_cjk(english):
+        return english
+    out, pos = [], 0
+    for roll in rolls:
+        want = abs(float(roll["val"]))
+        hit = next(
+            (m for m in _EN_NUMBER_RE.finditer(english, pos) if float(m.group(0)) == want), None
+        )
+        if hit is None:
+            return english
+        out.append(english[pos : hit.end()] + f"({roll['range']})")
+        pos = hit.end()
+    return "".join(out) + english[pos:]
+
+
 def normalize_zh_item_clipboard(raw_text: str) -> str:
     """Normalize Traditional/Simplified Chinese PoE2 Ctrl+C item headers to English."""
     if not raw_text or not contains_cjk(raw_text):
@@ -465,6 +529,9 @@ def normalize_zh_item_clipboard(raw_text: str) -> str:
     lines = iter(raw_text.splitlines())
     for line in lines:
         s = line.strip()
+        if not in_header and s.startswith("{") and s.endswith("}"):
+            out_lines.append(_zh_mod_header(s) or line)
+            continue
         if not in_header and re.match(r"^需求(?:[\s:：]|等级|等級|$)", s):
             req = s[2:].strip(" :：")
             if not req:
@@ -576,6 +643,6 @@ def normalize_zh_item_clipboard(raw_text: str) -> str:
         if in_header:
             out_lines.append(line)
             continue
-        out_lines.append(canonical_item_modifier(s_body) + suffix)
+        out_lines.append(_translate_rolled_modifier(s_body) + suffix)
 
     return "\n".join(out_lines)

@@ -959,10 +959,13 @@ class _HitMaskTagsMixin:
     def _forge_outcomes(self, state, act, fracture, *, is_last, pack):
         """Shared v1/v2 transitions. Keep each conditional cleanup cost on its own edge."""
         rarity, hit, block, p, s, desec = state[:6]
-        if rarity != 2 or desec:
+        if rarity != 2:
             return []
         prefix = act.side_con == AffixSide.PREFIX
         if act.kind == OperatorKind.FRACTURE_TRANSFER:
+            if desec:
+                # The transfer setup needs four fracturable lines; a Desecrated one never counts.
+                return []
             if isinstance(fracture, PendingTransfer):
                 if not act.transfer_cleanup or fracture.remaining_marks != act.remaining_marks:
                     return []
@@ -997,10 +1000,15 @@ class _HitMaskTagsMixin:
                 )
                 for direct, prob in ((True, 1 / (p + s)), (False, 1 - 1 / (p + s)))
             ]
-        if fracture or not is_last or self.imp_prot_p or self.imp_prot_s:
+        if fracture or not is_last:
             return []
         hp, hs, bp, bs = self._mask_side_counts(hit, block)
-        if (p <= hp and prefix) or (s <= hs and not prefix):
+        # The mark goes on a line nobody wants: not a target, not a kept existing line and
+        # not a Desecrated one (those cannot be marked; the item may still carry one).
+        junk = (p - hp - self.imp_prot_p) if prefix else (s - hs - self.imp_prot_s)
+        if desec == (1 if prefix else 2):
+            junk -= 1
+        if junk < 1:
             return []
         # Remove a same-family blocker first. A different remaining blocker prevents a finish.
         if block and (bp if prefix else bs) != block.bit_count():
@@ -2180,7 +2188,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                     b,
                     p,
                     s,
-                    0,
+                    desec,
                     f,
                     locks,
                     False,
@@ -2901,7 +2909,7 @@ class CraftingMdpSolver(_HitMaskTagsMixin):
                     for a in self._forge_actions
                     if a.transfer_cleanup and a.remaining_marks == st[6].remaining_marks
                 ]
-            elif rarity_i == 2 and not st[6] and not st[5]:
+            elif rarity_i == 2 and not st[6]:
                 cand_acts.extend(a for a in self._forge_actions if not a.transfer_cleanup)
 
             rem_cache: dict[

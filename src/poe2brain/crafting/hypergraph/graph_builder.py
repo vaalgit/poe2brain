@@ -1016,7 +1016,8 @@ class _GraphBuilderMixin(_HitMaskTagsMixin):
                         _add_general_action(st, st_trs, rem_cache, a)
                 transitions[sid] = st_trs
                 continue
-            if rarity_int == 2 and not has_frac and not desec and jp_idx < 0:
+            # _forge_outcomes keeps marks off Desecrated lines and refuses transfers there.
+            if rarity_int == 2 and not has_frac and jp_idx < 0:
                 for a in self._forge_actions:
                     if not a.transfer_cleanup:
                         _add_general_action(st, st_trs, rem_cache, a)

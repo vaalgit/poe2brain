@@ -1145,7 +1145,9 @@ class _TransitionsMixin:
                 has_frac,
                 is_last=self._goal_progress_score(hit_mask) == self._total_required_hits() - 1,
                 # A Forgemark reforge never adds a Crafted modifier; the count carries over.
-                pack=lambda h, b, p, s, f, locks: (2, h, b, p, s, 0, -1, f, locks, False, crafted),
+                pack=lambda h, b, p, s, f, locks: (
+                    2, h, b, p, s, desec, -1, f, locks, False, crafted
+                ),
             )
             return (outcomes, 0.0, 0.0) if outcomes else None
 
